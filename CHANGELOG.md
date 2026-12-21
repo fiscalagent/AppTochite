@@ -1,3 +1,10 @@
+## [2.11.5](https://github.com/fiscalagent/AppTochite/compare/v2.11.4...v2.11.5) (2026-12-21)
+
+
+### fix
+
+* **android:** добавить безопасное восстановление при сбоях запуска ([](https://github.com/fiscalagent/AppTochite/commit/0f7f73796b5ed36dcca1eb607334135512aef5ef))
+
 ## [2.11.4](https://github.com/fiscalagent/AppTochite/compare/v2.11.3...v2.11.4) (2026-12-21)
 
 

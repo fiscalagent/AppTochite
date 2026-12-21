@@ -7,6 +7,13 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '2.11.5',
+    date: '2026-12-21',
+    changes: [
+      '**android:** добавить безопасное восстановление при сбоях запуска',
+    ],
+  },
+  {
     version: '2.11.4',
     date: '2026-12-21',
     changes: [
