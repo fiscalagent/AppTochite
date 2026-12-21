@@ -1,3 +1,10 @@
+## [2.11.4](https://github.com/fiscalagent/AppTochite/compare/v2.11.3...v2.11.4) (2026-12-21)
+
+
+### fix
+
+* **backup:** remove 200 MiB import limit and batch photo writes atomically ([](https://github.com/fiscalagent/AppTochite/commit/401297a4a4825359c4abdde6f888cfa25b84023f))
+
 ## [2.11.3](https://github.com/fiscalagent/AppTochite/compare/v2.11.2...v2.11.3) (2026-11-21)
 
 

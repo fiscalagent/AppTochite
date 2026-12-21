@@ -7,6 +7,13 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '2.11.4',
+    date: '2026-12-21',
+    changes: [
+      '**backup:** remove 200 MiB import limit and batch photo writes atomically',
+    ],
+  },
+  {
     version: '2.11.3',
     date: '2026-11-21',
     changes: [
