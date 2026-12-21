@@ -3,6 +3,7 @@ import { RouterProvider } from 'react-router-dom'
 import { router } from './router'
 import { ToastProvider } from './components/Toast/ToastContext'
 import { AutoBackupProvider } from './contexts/AutoBackupContext'
+import { finishLaunch } from './utils/launchGuard'
 import { LocaleProvider } from './i18n'
 import BackupReminder from './components/BackupReminder/BackupReminder'
 import StorageWarning from './components/StorageWarning/StorageWarning'
@@ -52,6 +53,12 @@ async function runPurgeIfDue() {
 
 export default function App() {
   useHardwareBackButton()
+
+  useEffect(() => {
+    if (import.meta.env.MODE !== 'capacitor') return
+    const timer = window.setTimeout(finishLaunch, 12_000)
+    return () => window.clearTimeout(timer)
+  }, [])
 
   useEffect(() => {
     // Счётчик запусков (вне бэкапа) — для баннера установки «для возвращающихся».

@@ -487,6 +487,23 @@ export const en = {
       `Added: ${added}, updated: ${updated}, deleted: ${deleted}`,
   },
 
+  recovery: {
+    title: 'Recovery startup',
+    interrupted: 'Three starts in a row did not finish. You can try normal mode again or restore a backup.',
+    intro: 'Automatic backups and history have not started. Select a smaller JSON backup or open the app normally.',
+    normal: 'Open normal mode',
+    choose: 'Choose a JSON backup',
+    here: 'On this device',
+    inside: 'In the file, including trash',
+    summary: (c: number, s: number) => `Clients: ${c} · Sharpenings: ${s}`,
+    warning: 'All records and reference lists will be replaced without an internal snapshot. Changes missing from the file will be lost. Cancel if the backup is outdated.',
+    consent: 'I have a verified external copy of all important data and agree to replace it without an internal snapshot.',
+    replace: 'Replace data without snapshot',
+    invalid: 'Could not verify the file, records or links. Choose a full AppTochite backup with clients and sharpenings.',
+    incompatible: 'Could not verify the device database. Recovery requires the current schema. No data replaced.',
+    failed: 'Replacement did not complete. Keep the app installed and retain the original backup.',
+    done: 'Data replaced. Open normal mode and check your history. Keep the original file.',
+  },
   backup: {
     title: 'SETTINGS',
     compressionOn: 'Photo compression enabled',

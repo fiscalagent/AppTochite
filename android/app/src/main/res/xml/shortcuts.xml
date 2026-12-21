@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="backup_recovery"
+        android:shortcutShortLabel="@string/recovery_short"
+        android:shortcutLongLabel="@string/recovery_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="io.github.apptochite"
+            android:targetClass="io.github.apptochite.MainActivity"
+            android:data="apptochite://recovery" />
+    </shortcut>
+</shortcuts>
