@@ -17,6 +17,7 @@
 | Хранилище | Dexie.js (IndexedDB) | 4+ |
 | Офлайн / SW | Workbox (`vite-plugin-pwa`) | 1+ |
 | Нативная обёртка | Capacitor (Android APK, off-store) | 8+ |
+| Сборка Android | Gradle Wrapper с проверкой SHA-256 дистрибутива, Android Gradle Plugin, JDK | 8.14.6-all, 8.13.0, 21 |
 | QR-код | `qrcode` (цифровая визитка) | 1.5+ |
 | Импорт таблиц | `read-excel-file` (xlsx/csv справочников) | 9+ |
 | Камера | Web Camera API (PWA) / `@capacitor/camera` (APK) | — |
