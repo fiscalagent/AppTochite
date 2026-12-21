@@ -1,3 +1,4 @@
+import { countLive } from '../../db/sharpeningReads'
 import { useEffect, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { db } from '../../db/instance'
@@ -37,7 +38,7 @@ export default function FolderBackupPrompt() {
     async function check() {
       const [folderMeta, count] = await Promise.all([
         getFolderBackupMeta(db),
-        db.sharpenings.filter(sh => !sh.deletedAt).count(),
+        countLive(db, 'sharpenings'),
       ])
       if (folderMeta) return
       if (count === 0) return

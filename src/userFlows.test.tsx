@@ -248,3 +248,28 @@ it('creates a client and a sharpening through the forms and shows the sharpening
   const client = await db.clients.where('name').equals(clientName).first()
   expect(await db.sharpenings.toArray()).toMatchObject([{ clientId: client?.id, knifeBrand, status: 'accepted' }])
 })
+
+it('appends history without rereading the first page and switches search on and off', async () => {
+  const receivedAt = new Date(date)
+  await db.sharpenings.bulkAdd(Array.from({ length: 22 }, (_, i) => ({
+    clientId: 1, knifeBrand: 'Knife-' + (i + 1), status: 'done' as const, receivedAt,
+    deletedAt: i === 21 ? receivedAt : undefined,
+  })))
+  const read = vi.spyOn(db.sharpenings, 'bulkGet')
+  await renderAt('/history')
+  const rows = () => host.querySelectorAll('a[href^="/sharpenings/"]')
+  await waitFor(() => expect(rows()).toHaveLength(10))
+  expect(rows()[0].textContent).toContain('Knife-21')
+  read.mockClear()
+  await click(button(ru.history.loadMore(10, 11)))
+  await waitFor(() => expect(rows()).toHaveLength(20))
+  expect(read.mock.calls.map(([ids]) => ids)).toEqual([[11, 10, 9, 8, 7, 6, 5, 4, 3, 2]])
+  const search = host.querySelector<HTMLInputElement>('input[type=search]')!
+  await type(search, 'knife-20')
+  await waitFor(() => expect(rows()).toHaveLength(1))
+  expect(rows()[0].textContent).toContain('Knife-20')
+  await type(search, '')
+  await waitFor(() => expect(rows()).toHaveLength(10))
+  await act(async () => { await db.sharpenings.update(21, { deletedAt: new Date() }) })
+  await waitFor(() => expect(rows()[0].textContent).toContain('Knife-20'))
+})

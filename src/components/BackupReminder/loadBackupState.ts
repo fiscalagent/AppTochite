@@ -1,3 +1,4 @@
+import { countLive } from '../../db/sharpeningReads'
 import type { AppTochiteDB } from '../../db/db'
 import { getLastBackupAt } from '../../utils/backup'
 import { computeBackupLevel, type BackupLevel } from './computeBackupLevel'
@@ -33,17 +34,13 @@ export async function loadBackupState(db: AppTochiteDB): Promise<BackupState> {
 
   const lastBackupAt = await getLastBackupAt(db)
 
+  const liveSharpenings = await countLive(db, 'sharpenings')
+  // updatedAt не индексирован. После первого бэкапа нужен один проход.
   const newRecords = lastBackupAt
-    ? (await db.clients
-        .filter(c => !c.deletedAt && !!c.updatedAt && c.updatedAt > lastBackupAt)
-        .count())
-      + (await db.sharpenings
-        .filter(s => !s.deletedAt && !!s.updatedAt && s.updatedAt > lastBackupAt)
-        .count())
-    : (await db.clients.filter(c => !c.deletedAt).count())
-      + (await db.sharpenings.filter(s => !s.deletedAt).count())
-
-  const liveSharpenings = await db.sharpenings.filter(s => !s.deletedAt).count()
+    ? (await db.clients.filter(c => !c.deletedAt && !!c.updatedAt && c.updatedAt > lastBackupAt).count())
+      + (liveSharpenings ? await db.sharpenings
+        .filter(s => !s.deletedAt && !!s.updatedAt && s.updatedAt > lastBackupAt).count() : 0)
+    : (await countLive(db, 'clients')) + liveSharpenings
 
   const level = computeBackupLevel({
     lastBackupAt,

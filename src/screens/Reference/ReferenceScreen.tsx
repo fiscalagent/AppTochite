@@ -1,3 +1,4 @@
+import { stonePositions } from '../../db/sharpeningReads'
 import { useState, useRef, useEffect, useMemo, Fragment } from 'react'
 import { createPortal } from 'react-dom'
 import { useNavigate, useParams } from 'react-router-dom'
@@ -399,22 +400,8 @@ function heatColor(pct: number): string {
 
 function StoneHeatmap() {
   const t = useT()
-  const sharpenings = useLiveQuery(() => db.sharpenings.toArray().then(arr => arr.filter(s => !s.deletedAt)), [])
-
-  if (!sharpenings) return null
-
-  const byPos: Record<number, Record<string, number>> = {}
-  for (const sh of sharpenings) {
-    const stones = sh.stones ?? []
-    if (stones.length === 0) continue
-    const maxOrder = Math.max(...stones.map(s => s.order))
-    for (const stone of stones) {
-      const isLast = stone.order === maxOrder
-      const pos = (isLast || stone.order >= 5) ? 5 : stone.order
-      if (!byPos[pos]) byPos[pos] = {}
-      byPos[pos][stone.name] = (byPos[pos][stone.name] ?? 0) + 1
-    }
-  }
+  const byPos = useLiveQuery(() => stonePositions(db), [])
+  if (!byPos) return null
 
   const totals: Record<string, number> = {}
   for (const posMap of Object.values(byPos)) {
