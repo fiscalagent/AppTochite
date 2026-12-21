@@ -169,7 +169,9 @@ export default function BackupScreen() {
   const [compressed, setCompressed] = useState(
     localStorage.getItem(PHOTO_COMPRESS_KEY) === 'on'
   )
-  const [storageMb, setStorageMb] = useState<number | null>(null)
+  const [storage, setStorage] = useState<StorageEstimate>()
+  const [reading, setReading] = useState(false)
+  const [written, setWritten] = useState(0)
   const [opfsMeta, setOpfsMeta] = useState<OPFSBackupMeta | null | undefined>(undefined)
   const [dailyMeta, setDailyMeta] = useState<DailyBackupMeta | null | undefined>(undefined)
   const [folderMeta, setFolderMeta] = useState<FolderBackupMeta | null | undefined>(undefined)
@@ -241,11 +243,7 @@ export default function BackupScreen() {
   }, [])
 
   useEffect(() => {
-    if ('storage' in navigator && 'estimate' in navigator.storage) {
-      navigator.storage.estimate().then(({ usage }) => {
-        if (usage != null) setStorageMb(usage / (1024 * 1024))
-      })
-    }
+    if (navigator.storage?.estimate) navigator.storage.estimate().then(setStorage).catch(() => setStorage({}))
     refreshOpfsMeta()
     // eslint-disable-next-line react-hooks/set-state-in-effect -- async fetch-on-mount: setState только после await
     refreshCloud()
@@ -588,16 +586,24 @@ export default function BackupScreen() {
   async function handleFileChange(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0]
     if (!file) return
-    if (file.size > 200 * 1024 * 1024) {
-      showToast(t.backup.fileTooLarge)
-      return
-    }
+    e.target.value = ''
+    setReading(true)
     try {
       const parsed = JSON.parse(await file.text(), reviveDates)
       applyPreview(parsed, t.backup.invalidFormat)
-    } catch {
-      showToast(t.backup.fileReadError)
+    } catch (error) {
+      showToast(importError(error, error instanceof SyntaxError ? t.backup.invalidFormat : t.backup.fileReadError))
+    } finally {
+      setReading(false)
     }
+  }
+
+  function importError(error: unknown, fallback: string) {
+    if (error instanceof Error || error instanceof DOMException) {
+      if (error.name === 'QuotaExceededError') return t.backup.noSpace
+      if (error instanceof RangeError) return t.backup.resourceError
+    }
+    return fallback
   }
 
   function selectedBackup(): BackupFile | null {
@@ -614,15 +620,16 @@ export default function BackupScreen() {
     const backup = selectedBackup()
     if (!backup) return
     setConfirmReplace(false)
+    setWritten(0)
     setRestoring(true)
     try {
       await createPreRestoreSnapshot(db)
-      await restoreBackup(db, backup)
+      await restoreBackup(db, backup, setWritten)
       track('backup_restore', { mode: 'replace' }).catch(() => {})
       showToast(t.backup.restored)
       navigate('/')
-    } catch {
-      showToast(t.backup.restoreError)
+    } catch (error) {
+      showToast(importError(error, t.backup.restoreError))
       setRestoring(false)
     }
   }
@@ -647,8 +654,8 @@ export default function BackupScreen() {
       setMergeStats(stats)
       setPreview(null)
       if (fileInputRef.current) fileInputRef.current.value = ''
-    } catch {
-      showToast(t.backup.mergeError)
+    } catch (error) {
+      showToast(importError(error, t.backup.mergeError))
       setMerging(false)
     }
   }
@@ -728,7 +735,7 @@ export default function BackupScreen() {
           {fmtDateTimeLong(locale, c.date)}{c.size ? ` · ${fmtSize(c.size)}` : ''}
         </span>
       </div>
-      <button className={s.copyBtn} onClick={() => c.run()}>
+      <button className={s.copyBtn} disabled={reading} onClick={() => c.run()}>
         {c.action === 'download' ? t.backup.copyDownloadBtn : t.backup.copyRestoreBtn}
       </button>
     </div>
@@ -1003,8 +1010,8 @@ export default function BackupScreen() {
             )}
 
             {/* Из файла — отдельный путь */}
-            <button className={s.primaryBtn} onClick={() => fileInputRef.current?.click()}>
-              {t.backup.chooseFile}
+            <button className={s.primaryBtn} disabled={reading} onClick={() => fileInputRef.current?.click()}>
+              {reading ? t.backup.reading : t.backup.chooseFile}
             </button>
             <input
               ref={fileInputRef}
@@ -1046,6 +1053,9 @@ export default function BackupScreen() {
                 </label>
               </div>
             )}
+            {restoring && written > 0 && unlinked && (
+              <p role="status">{t.backup.written(written, preview.data.sharpenings.length - unlinked.length)}</p>
+            )}
             <div className={s.previewActions}>
               <button className={s.primaryBtn} onClick={handleMerge} disabled={merging || restoring || !canApplyPreview}>
                 {merging ? t.backup.merging : t.backup.merge}
@@ -1053,7 +1063,7 @@ export default function BackupScreen() {
               <button className={s.dangerBtn} onClick={() => setConfirmReplace(true)} disabled={restoring || merging || !canApplyPreview}>
                 {restoring ? t.backup.restoring : t.backup.replaceAll}
               </button>
-              <button className={s.secondaryBtn} onClick={() => {
+              <button className={s.secondaryBtn} disabled={restoring || merging} onClick={() => {
                 setPreview(null)
                 if (fileInputRef.current) fileInputRef.current.value = ''
               }}>
@@ -1078,43 +1088,18 @@ export default function BackupScreen() {
           <div className={s.collapseContent}>
             {/* Размер базы данных */}
             <p className={s.sectionTitle}>{t.backup.dbSection}</p>
-            {(() => {
-              const MAX_MB = 200
-              const WARN_MB = 100
-              const fillPct = storageMb != null ? Math.min((storageMb / MAX_MB) * 100, 100) : 0
-              const fillColor =
-                storageMb == null ? 'var(--bg-400)'
-                : storageMb < WARN_MB ? 'var(--status-done)'
-                : storageMb < 160 ? '#F5A623'
-                : 'var(--danger)'
-              const hint =
-                storageMb == null ? t.backup.computing
-                : storageMb < WARN_MB ? t.backup.dbNormal
-                : storageMb < 160 ? t.backup.dbIncreaseCompress
-                : t.backup.dbAlmostFull
-              return (
-                <div className={s.dbCard}>
-                  <div className={s.dbHeader}>
-                    <span className={s.dbLabel}>{t.backup.storageSize}</span>
-                    {storageMb != null && (
-                      <span className={s.dbSize}>
-                        {t.backup.dbSizeOf(storageMb < 0.1 ? '< 0.1' : storageMb.toFixed(1))}
-                      </span>
-                    )}
-                  </div>
-                  <div className={s.progressTrack}>
-                    <div className={s.progressFill} style={{ width: `${fillPct}%`, background: fillColor }} />
-                    <div className={s.progressMark} />
-                  </div>
-                  <div className={s.dbFooter}>
-                    <span className={s.dbHint} style={{ color: fillColor === 'var(--bg-400)' ? 'var(--text-300)' : fillColor }}>
-                      {hint}
-                    </span>
-                    <span className={s.dbMarkLabel}>{t.backup.mb100}</span>
-                  </div>
+            <div className={s.dbCard}>
+              <div className={s.dbHeader}>
+                <span className={s.dbLabel}>{t.backup.storageSize}</span>
+                <span className={s.dbSize}>{storage?.usage == null ? '—' : fmtSize(storage.usage)}</span>
+              </div>
+              {storage?.quota != null && storage.quota > 0 && (
+                <div className={s.dbHeader}>
+                  <span className={s.dbLabel}>{t.backup.storageQuota}</span>
+                  <span className={s.dbSize}>{fmtSize(storage.quota)}</span>
                 </div>
-              )
-            })()}
+              )}
+            </div>
             <button
               role="switch"
               aria-checked={compressed}

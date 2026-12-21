@@ -983,7 +983,9 @@ export async function mergeBackup(database: AppTochiteDB, backup: BackupFile): P
   return stats
 }
 
-export async function restoreBackup(database: AppTochiteDB, backup: BackupFile): Promise<void> {
+export async function restoreBackup(
+  database: AppTochiteDB, backup: BackupFile, onWritten?: (count: number) => void,
+): Promise<void> {
   if (!hasValidBackupClientLinks(backup)) throw new Error('Invalid backup client links')
   await database.transaction(
     'rw',
@@ -1007,13 +1009,21 @@ export async function restoreBackup(database: AppTochiteDB, backup: BackupFile):
         arr.map(r => (r.guid ? r : { ...r, guid: uuid() }))
       const putTasks = [
         database.clients.bulkPut(withGuid(backup.data.clients)),
-        database.sharpenings.bulkPut(withGuid(backup.data.sharpenings)),
         database.stones.bulkPut(backup.data.stones.map(normalizeStoneFromBackup)),
         database.steels.bulkPut(backup.data.steels),
         database.knives.bulkPut(backup.data.knives),
       ]
       if (hasMeta) putTasks.push(database.meta.bulkPut(backup.data.meta!))
       await Promise.all(putTasks)
+
+      // Ограничиваем число одновременных запросов с фото. Все порции остаются в одной транзакции.
+      const rows = backup.data.sharpenings
+      const batchSize = 16
+      for (let offset = 0; offset < rows.length; offset += batchSize) {
+        const batch = rows.slice(offset, offset + batchSize)
+        await database.sharpenings.bulkPut(withGuid(batch))
+        onWritten?.(offset + batch.length)
+      }
     }
   )
 }

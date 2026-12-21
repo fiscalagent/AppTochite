@@ -485,6 +485,27 @@ describe('exportBackup + restoreBackup', () => {
     expect(self!.name).toBe('Я')
   })
 
+  it('rolls back earlier photo batches when a later batch fails', async () => {
+    const clientId = await db.clients.add({ name: 'Original', isSelf: false, createdAt: new Date() })
+    const backup = await exportBackup(db)
+    backup.data.clients[0].name = 'Replacement'
+    backup.data.sharpenings = Array.from({ length: 33 }, (_, i) => ({
+      id: i + 1, clientId, knifeBrand: 'Test', receivedAt: new Date(), status: 'accepted',
+      photosBefore: ['data:image/jpeg;base64,AAAA'],
+    })) as BackupFile['data']['sharpenings']
+    const progress: number[] = []
+    await expect(restoreBackup(db, backup, count => {
+      progress.push(count)
+      if (count > 16) throw new Error('Interrupted')
+    })).rejects.toThrow('Interrupted')
+    expect(progress).toEqual([16, 32])
+    expect(await db.sharpenings.count()).toBe(0)
+    expect((await db.clients.get(clientId))?.name).toBe('Original')
+    await restoreBackup(db, backup)
+    expect(await db.sharpenings.count()).toBe(33)
+    expect((await db.sharpenings.get(33))?.photosBefore).toEqual(backup.data.sharpenings[32].photosBefore)
+  })
+
   it('восстановление в транзакции: при ошибке данные не затираются', async () => {
     await db.clients.add({ name: 'Оригинал', isSelf: false, createdAt: new Date() })
 
