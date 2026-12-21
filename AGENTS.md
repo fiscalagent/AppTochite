@@ -1,5 +1,15 @@
 # Инструкции для Codex
 
+## Официальные адреса и контроль релиза
+
+- Лендинг — https://apptochite.github.io/ (исходники в https://github.com/AppTochite/apptochite.github.io).
+- PWA — https://fiscalagent.github.io/AppTochite/
+- Репозиторий — https://github.com/fiscalagent/AppTochite
+- Последний стабильный релиз — https://github.com/fiscalagent/AppTochite/releases/latest
+- Постоянный адрес APK — https://github.com/fiscalagent/AppTochite/releases/latest/download/app-release.apk
+
+После каждого релиза обязательно дождись публикации APK и проверь соответствие скачиваемого файла актуальной стабильной версии. На действующем лендинге проверь все ссылки Android, включая нижнюю. Они должны вести на постоянный адрес APK. Сверь тег релиза, имя файла `app-release.apk`, Android-пакет `io.github.apptochite`, `versionName` и SHA-256 скачанного файла с релизом. При недоступности или расхождении сообщи об ошибке и не объявляй выпуск завершённым.
+
 ## Перед началом работы
 
 - Считай репозиторий существующим проектом; не создавай приложение заново.
