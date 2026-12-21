@@ -1,3 +1,10 @@
+## [2.11.6](https://github.com/fiscalagent/AppTochite/compare/v2.11.5...v2.11.6) (2026-12-21)
+
+
+### perf
+
+* сократить загрузку фотографий в истории, списках, статистике и корзине ([](https://github.com/fiscalagent/AppTochite/commit/63c151f7def70db0ec9cd1935bb96905fe6acacb))
+
 ## [2.11.5](https://github.com/fiscalagent/AppTochite/compare/v2.11.4...v2.11.5) (2026-12-21)
 
 

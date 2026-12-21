@@ -7,6 +7,13 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '2.11.6',
+    date: '2026-12-21',
+    changes: [
+      'сократить загрузку фотографий в истории, списках, статистике и корзине',
+    ],
+  },
+  {
     version: '2.11.5',
     date: '2026-12-21',
     changes: [
