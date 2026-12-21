@@ -30,10 +30,13 @@ permissions:
 jobs:
   release-apk:
     runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.release.tag_name || github.event.inputs.tag }}
+      APK: android/app/build/outputs/apk/release/app-release.apk
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ github.event.release.tag_name || github.event.inputs.tag }}
+          ref: refs/tags/${{ env.TAG }}
 
       - uses: actions/setup-node@v5
         with:
@@ -70,7 +73,50 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
 
+      - name: Check APK package and version before upload
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s "$APK"
+          aapt=$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -V | tail -1)
+          package=$("$aapt" dump badging "$APK" | grep '^package: ')
+          if [[ "$package" != *"name='io.github.apptochite'"* || "$package" != *"versionName='${TAG#v}'"* ]]; then
+            echo "::error::APK package or version does not match AppTochite $TAG"
+            exit 1
+          fi
+
       - name: Upload APK to release
-        run: gh release upload "${{ github.event.release.tag_name || github.event.inputs.tag }}" android/app/build/outputs/apk/release/app-release.apk --clobber
+        run: gh release upload "$TAG" "$APK" --clobber
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify published Android download
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Черновик и предварительный релиз проверяем по их собственному тегу.
+          preview=$(gh release view "$TAG" --json isPrerelease,isDraft --jq '.isPrerelease or .isDraft')
+          if [[ "$preview" == true ]]; then
+            gh release download "$TAG" --pattern app-release.apk --output "$RUNNER_TEMP/check.apk"
+            cmp "$APK" "$RUNNER_TEMP/check.apk"
+            exit 0
+          fi
+          for attempt in {1..8}; do
+            url="https://github.com/$GITHUB_REPOSITORY/releases/latest/download/app-release.apk"
+            latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+            # Ручная пересборка старой версии не должна сравниваться с новым релизом.
+            if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$latest" != "$TAG" && "$(printf '%s\n' "$TAG" "$latest" | sort -V | tail -1)" == "$latest" ]]; then
+              url="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/app-release.apk"
+            fi
+            if curl --fail --silent --show-error --location --proto '=https' --max-time 90 \
+                --output "$RUNNER_TEMP/check.apk" "$url" && cmp -s "$APK" "$RUNNER_TEMP/check.apk"; then
+              sha256sum "$RUNNER_TEMP/check.apk"
+              echo "Verified $TAG via $url"
+              exit 0
+            fi
+            if (( attempt < 8 )); then sleep 15; fi
+          done
+          echo "::error::Published APK unavailable or different from the signed build for $TAG"
+          exit 1
