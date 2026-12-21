@@ -81,9 +81,10 @@ async function type(input: HTMLInputElement, value: string) {
   })
 }
 
-async function importText(text: string) {
+async function importText(text: string, size?: number) {
   const input = host.querySelector<HTMLInputElement>('input[type=file]')!
   const file = new File([text], 'backup.json', { type: 'application/json' })
+  if (size != null) Object.defineProperty(file, 'size', { value: size })
   Object.defineProperty(file, 'text', { value: async () => text })
   Object.defineProperty(input, 'files', { configurable: true, value: [file] })
   await act(async () => input.dispatchEvent(new Event('change', { bubbles: true })))
@@ -108,6 +109,24 @@ const legacyBackup = {
 }
 
 describe('backup screen', () => {
+  it.each([199, 200, 201, 250, 500, 1024])('accepts a reported file size of %i MiB for preview', async size => {
+    await renderAt('/backup')
+    await importText(JSON.stringify(legacyBackup), size * 1024 ** 2)
+    expect(button(ru.backup.replaceAll).disabled).toBe(false)
+    expect(await db.clients.count()).toBe(0)
+  })
+
+  it('reports insufficient storage and keeps existing data on a failed write', async () => {
+    await db.clients.add({ name: 'Original', isSelf: false, createdAt: new Date() })
+    await renderAt('/backup')
+    await importText(JSON.stringify(legacyBackup))
+    vi.spyOn(db.sharpenings, 'bulkPut').mockRejectedValueOnce(new DOMException('Full', 'QuotaExceededError'))
+    await click(button(ru.backup.replaceAll))
+    await click(button(ru.backup.replaceAll, replaceDialog()))
+    await waitFor(() => expect(document.body.textContent).toContain(ru.backup.noSpace))
+    expect((await db.clients.toArray()).map(c => c.name)).toEqual(['Original'])
+  })
+
   it('previews a legacy import and replaces data only after confirmation', async () => {
     const originalId = await db.clients.add({ name: 'Original', isSelf: false, createdAt: new Date() })
     const router = await renderAt('/backup')
