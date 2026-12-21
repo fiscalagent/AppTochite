@@ -1,8 +1,8 @@
+import { knifeFrequency, clientHistoryIds, readPage } from '../../db/sharpeningReads'
 import { useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { useLiveQuery } from 'dexie-react-hooks'
-import Dexie from 'dexie'
-import { db, type Sharpening } from '../../db/instance'
+import { db } from '../../db/instance'
 import Avatar from '../../components/Avatar/Avatar'
 import StatusPill from '../../components/StatusPill/StatusPill'
 import ConfirmModal from '../../components/ConfirmModal/ConfirmModal'
@@ -49,75 +49,13 @@ export default function ClientCard() {
   // «ещё грузится». null явно означает «записи нет» и включает ветку not-found.
   const client = useLiveQuery(async () => (await db.clients.get(clientId)) ?? null, [clientId])
 
-  const truncate = (sh: Sharpening): Sharpening => ({
-    ...sh,
-    photosBefore: sh.photosBefore?.slice(0, 1),
-    photosAfter: sh.photosAfter?.slice(0, 1),
-  })
+  const knifeBrands = useLiveQuery(async () =>
+    [...(await knifeFrequency(db, clientId)).keys()].sort(), [clientId])
 
-  // Бренды ножей клиента — для чипов фильтра. Ключи составного индекса
-  // [clientId+knifeBrand], без разворачивания записей (в т.ч. фото). Индекс не
-  // знает про deletedAt, поэтому мягко удалённые (TTL корзины 3 дня) вычитаем
-  // отдельным дешёвым запросом — тот же приём, что и в SharpeningForm.
-  const knifeBrands = useLiveQuery(async () => {
-    const pairs = await db.sharpenings
-      .where('[clientId+knifeBrand]')
-      .between([clientId, Dexie.minKey], [clientId, Dexie.maxKey])
-      .keys() as unknown as [number, string][]
-    const counts = new Map<string, number>()
-    for (const [, brand] of pairs) counts.set(brand, (counts.get(brand) ?? 0) + 1)
-    if (counts.size > 0) {
-      const deleted = await db.sharpenings.where('deletedAt').above(new Date(0))
-        .and(sh => sh.clientId === clientId).toArray()
-      for (const sh of deleted) counts.set(sh.knifeBrand, (counts.get(sh.knifeBrand) ?? 0) - 1)
-    }
-    return [...counts.entries()].filter(([, n]) => n > 0).map(([b]) => b).sort()
-  }, [clientId])
-
-  // Точное количество заточек (для пагинации) — считается индексом, без чтения
-  // самих записей.
-  const totalCount = useLiveQuery(async () => {
-    if (knifeFilter) {
-      const cnt = await db.sharpenings.where('[clientId+knifeBrand]').equals([clientId, knifeFilter]).count()
-      const deletedCnt = await db.sharpenings.where('deletedAt').above(new Date(0))
-        .and(sh => sh.clientId === clientId && sh.knifeBrand === knifeFilter).count()
-      return cnt - deletedCnt
-    }
-    const cnt = await db.sharpenings.where('clientId').equals(clientId).count()
-    const deletedCnt = await db.sharpenings.where('deletedAt').above(new Date(0))
-      .and(sh => sh.clientId === clientId).count()
-    return cnt - deletedCnt
-  }, [clientId, knifeFilter])
-
-  // Раньше здесь читалась ВСЯ история заточек клиента целиком (полные
-  // photosBefore/photosAfter, обрезанные до одного фото уже ПОСЛЕ чтения), а
-  // пагинация резала уже загруженный в память массив. Для «Я» с историей за
-  // годы это читало и разворачивало тысячи фото при каждом заходе на карточку.
-  // Теперь читаем ровно PAGE_SIZE записей на текущую страницу.
-  const pageItems = useLiveQuery(async () => {
-    if (knifeFilter) {
-      const ids = await db.sharpenings
-        .where('[clientId+knifeBrand]').equals([clientId, knifeFilter])
-        .primaryKeys()
-      const records = await db.sharpenings.bulkGet(ids as number[])
-      const alive = records.filter((r): r is Sharpening => !!r && !r.deletedAt)
-      alive.sort((a, b) => new Date(b.receivedAt).getTime() - new Date(a.receivedAt).getTime())
-      return alive.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE).map(truncate)
-    }
-    // .filter() ДО .offset()/.limit() — иначе offset/limit режут по сырому
-    // индексу (включая мягко удалённые записи), а totalCount выше считает
-    // только живые: страницы расходились со счётчиком, и часть заточек,
-    // отстоящих дальше мягко удалённых, переставала быть доступной постранично.
-    const rows = await db.sharpenings
-      .where('[clientId+receivedAt]')
-      .between([clientId, Dexie.minKey], [clientId, Dexie.maxKey])
-      .reverse()
-      .filter(sh => !sh.deletedAt)
-      .offset(page * PAGE_SIZE)
-      .limit(PAGE_SIZE)
-      .toArray()
-    return rows.map(truncate)
-  }, [clientId, knifeFilter, page])
+  const ids = useLiveQuery(() => clientHistoryIds(db, clientId, knifeFilter), [clientId, knifeFilter])
+  const totalCount = ids?.length
+  const pageItems = useLiveQuery(() =>
+    readPage(db, ids?.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE) ?? []), [ids, page])
 
   async function handleDelete() {
     await softDeleteClient(db, clientId)
@@ -237,10 +175,7 @@ export default function ClientCard() {
                   <div className={s.knifeName}>{sh.knifeBrand}</div>
                   <div className={s.sharpeningMeta}>{formatDate(sh.receivedAt, locale)}</div>
                 </div>
-                {(() => {
-                  const thumb = sh.photosAfter?.[0] ?? sh.photosBefore?.[0]
-                  return thumb ? <img src={thumb} className={s.thumb} alt="" loading="lazy" decoding="async" /> : null
-                })()}
+                {sh.thumb && <img src={sh.thumb} className={s.thumb} alt="" loading="lazy" decoding="async" />}
                 <div className={s.sharpeningRight}>
                   {sh.price != null && (
                     <span className={s.price}>{fmtMoney(locale, sh.price)}</span>

@@ -1,8 +1,8 @@
 import { useState, useEffect } from 'react'
 import { Link } from 'react-router-dom'
 import { useLiveQuery } from 'dexie-react-hooks'
-import Dexie from 'dexie'
-import { db, type SharpeningStatus, type Sharpening } from '../../db/instance'
+import { clientNames, historyCounts, historyKeys, readPage, searchHistory } from '../../db/sharpeningReads'
+import { db, type SharpeningStatus } from '../../db/instance'
 import StatusPill from '../../components/StatusPill/StatusPill'
 import { useLocale, fmtMoney, fmtDateShort, fmtDateMonthYear, type Locale } from '../../i18n'
 import s from './HistoryFeed.module.css'
@@ -16,19 +16,42 @@ const SEARCH_DEBOUNCE_MS = 250
 // ≈ how many rows fit the screen on first load; min 10
 const PAGE_SIZE = Math.max(10, Math.floor((window.innerHeight - 220) / 68))
 
-// Стоп-сигнал для курсора Dexie: бросаем его внутри each(), чтобы прервать
-// обход таблицы, как только набрали нужное для экрана количество совпадений —
-// не читаем (и не разворачиваем фото) записи, которые всё равно не попадут
-// на страницу.
-const STOP = Symbol('stop')
+type Row = Awaited<ReturnType<typeof searchHistory>>['rows'][number]
+type Item = { id: number; receivedAt: Date; match?: Row }
 
-type Row = { sh: Sharpening; clientName: string }
-
-function toRow(sh: Sharpening, clientMap: Record<number, string>): Row {
-  return {
-    sh: { ...sh, photosBefore: sh.photosBefore?.slice(0, 1), photosAfter: sh.photosAfter?.slice(0, 1) },
-    clientName: clientMap[sh.clientId] ?? '—',
-  }
+// «Ещё» добавляет страницы. Подписка уже показанной страницы зависит
+// только от её ключей и изменений самих записей.
+function HistoryPage({ items, names, debouncedQuery }: {
+  items: Item[]
+  names: Map<number, string>
+  debouncedQuery: string
+}) {
+  const { locale } = useLocale()
+  const ids = items.map(item => item.id)
+  const matched = !!items[0].match
+  const page = useLiveQuery(async () => matched ? [] : readPage(db, ids), [ids.join(','), matched])
+  const rows: Row[] = matched ? items.map(item => item.match!) : page ?? []
+  return rows.map(sh => (
+    <Link key={sh.id} to={`/sharpenings/${sh.id}`} className={s.row}>
+      <div className={s.info}>
+        <div className={s.knife}>{sh.knifeBrand}</div>
+        <div className={s.meta}>{names.get(sh.clientId) ?? '—'}</div>
+        {debouncedQuery && sh.comment?.toLowerCase().includes(debouncedQuery) && (
+          <div className={s.commentSnippet}>
+            {sh.comment.length > 70 ? sh.comment.slice(0, 70) + '…' : sh.comment}
+          </div>
+        )}
+      </div>
+      {sh.thumb && <img src={sh.thumb} className={s.thumb} alt="" loading="lazy" decoding="async" />}
+      <div className={s.right}>
+        {sh.price != null && (
+          <span className={s.price}>{fmtMoney(locale, sh.price)}</span>
+        )}
+        <StatusPill status={sh.status} />
+        <span className={s.date}>{dayLabel(sh.receivedAt, locale)}</span>
+      </div>
+    </Link>
+  ))
 }
 
 function monthKey(date: Date | string) {
@@ -68,91 +91,34 @@ export default function HistoryFeed() {
     setVisibleCount(PAGE_SIZE)
   }
 
-  // Дешёвый точный подсчёт «сколько всего» — доступен только без текстового
-  // поиска: status/deletedAt индексированы, .count() не разворачивает записи
-  // (в т.ч. фото). При активном поиске точный остаток недоступен без полного
-  // скана таблицы, поэтому для этого случая ниже показываем «Ещё N» без «из».
-  const indexedTotal = useLiveQuery(async () => {
-    if (isSearching) return undefined
-    if (filter === 'all') {
-      const total = await db.sharpenings.count()
-      const deleted = await db.sharpenings.where('deletedAt').above(new Date(0)).count()
-      return total - deleted
-    }
-    const total = await db.sharpenings.where('status').equals(filter).count()
-    const deletedInStatus = await db.sharpenings.where('deletedAt').above(new Date(0))
-      .filter(sh => sh.status === filter).count()
-    return total - deletedInStatus
-  }, [filter, isSearching])
-
-  // Счётчик «заточено N» в шапке — не зависит от фильтра/поиска, поэтому
-  // считается отдельно и всегда через индекс status, а не по загруженным rows.
-  const doneTotal = useLiveQuery(async () => {
-    const total = await db.sharpenings.where('status').equals('done').count()
-    const deletedDone = await db.sharpenings.where('deletedAt').above(new Date(0))
-      .filter(sh => sh.status === 'done').count()
-    return total - deletedDone
-  }, [])
-
-  // Раньше здесь была db.sharpenings.orderBy('receivedAt').toArray() целиком —
-  // абсолютно все заточки со всеми фото «до/после» за всё время использования,
-  // при КАЖДОМ заходе на вкладку «История» (и при любой правке где-либо в
-  // sharpenings, из-за реактивности useLiveQuery). Показывались при этом от
-  // силы десяток строк. Теперь без поиска читаем строго visibleCount записей
-  // напрямую из индекса [status+receivedAt]/receivedAt; с поиском — курсором
-  // с ранней остановкой, как только набрали достаточно совпадений.
+  const names = useLiveQuery(() => clientNames(db), [])
+  const counts = useLiveQuery(() => historyCounts(db), [])
+  const doneTotal = counts?.done
   const data = useLiveQuery(async () => {
-    const clients = (await db.clients.toArray()).filter(c => !c.deletedAt)
-    const clientMap = Object.fromEntries(clients.map(c => [c.id!, c.name])) as Record<number, string>
-
-    if (!isSearching) {
-      // .filter() ДО .limit() — иначе limit режет по сырому индексу (включая
-      // мягко удалённые записи), а indexedTotal (и hasMore/restCount от него)
-      // считает только живые: при накопленных в корзине заточках кнопка «Ещё»
-      // могла пропасть раньше, чем реально подгружены все живые записи.
-      const coll = filter === 'all'
-        ? db.sharpenings.orderBy('receivedAt').reverse()
-        : db.sharpenings.where('[status+receivedAt]')
-            .between([filter, Dexie.minKey], [filter, Dexie.maxKey])
-            .reverse()
-      const page = await coll.filter(sh => !sh.deletedAt).limit(visibleCount).toArray()
-      return page.map(sh => toRow(sh, clientMap))
+    if (!names) return undefined
+    if (debouncedQuery) {
+      const result = await searchHistory(db, filter, debouncedQuery, names, visibleCount)
+      return {
+        items: result.rows.map(match => ({ id: match.id!, receivedAt: match.receivedAt, match })),
+        hasMore: result.hasMore,
+      }
     }
+    return { items: await historyKeys(db, filter, visibleCount), hasMore: false }
+  }, [filter, debouncedQuery, visibleCount, names])
 
-    const rows: Row[] = []
-    try {
-      await db.sharpenings.orderBy('receivedAt').reverse().each(sh => {
-        if (sh.deletedAt) return
-        if (filter !== 'all' && sh.status !== filter) return
-        const clientName = clientMap[sh.clientId] ?? '—'
-        const hit =
-          sh.knifeBrand.toLowerCase().includes(debouncedQuery) ||
-          clientName.toLowerCase().includes(debouncedQuery) ||
-          (!!sh.steel && sh.steel.toLowerCase().includes(debouncedQuery)) ||
-          (!!sh.comment && sh.comment.toLowerCase().includes(debouncedQuery))
-        if (!hit) return
-        rows.push(toRow(sh, clientMap))
-        if (rows.length >= visibleCount + 1) throw STOP
-      })
-    } catch (e) {
-      if (e !== STOP) throw e
-    }
-    return rows
-  }, [filter, isSearching, debouncedQuery, visibleCount])
-
-  const visible = isSearching ? (data ?? []).slice(0, visibleCount) : (data ?? [])
-  const hasMore = isSearching
-    ? (data?.length ?? 0) > visibleCount
-    : indexedTotal != null && indexedTotal > visibleCount
-  const restCount = !isSearching && indexedTotal != null ? indexedTotal - visibleCount : undefined
-
-  // group visible slice by month
-  const groups: { key: string; items: typeof visible }[] = []
+  const visible = data?.items ?? []
+  const restCount = !isSearching && counts ? counts[filter] - visibleCount : undefined
+  const hasMore = isSearching ? data?.hasMore : (restCount ?? 0) > 0
+  const groups: { key: string; pages: Item[][] }[] = []
   for (const item of visible) {
-    const key = monthKey(item.sh.receivedAt)
-    const existing = groups.find(g => g.key === key)
-    if (existing) existing.items.push(item)
-    else groups.push({ key, items: [item] })
+    const key = monthKey(item.receivedAt)
+    let group = groups.at(-1)
+    if (!group || group.key !== key) {
+      group = { key, pages: [[]] }
+      groups.push(group)
+    }
+    if (group.pages.at(-1)!.length === PAGE_SIZE) group.pages.push([])
+    group.pages.at(-1)!.push(item)
   }
 
   return (
@@ -195,31 +161,8 @@ export default function HistoryFeed() {
         {groups.map(group => (
           <div key={group.key} className={s.monthGroup}>
             <div className={s.monthLabel}>{monthLabel(group.key, locale)}</div>
-            {group.items.map(({ sh, clientName }) => (
-              <Link key={sh.id} to={`/sharpenings/${sh.id}`} className={s.row}>
-                <div className={s.info}>
-                  <div className={s.knife}>{sh.knifeBrand}</div>
-                  <div className={s.meta}>{clientName}</div>
-                  {isSearching && sh.comment?.toLowerCase().includes(debouncedQuery) && (
-                    <div className={s.commentSnippet}>
-                      {sh.comment.length > 70 ? sh.comment.slice(0, 70) + '…' : sh.comment}
-                    </div>
-                  )}
-                </div>
-                {(() => {
-                  const thumb = sh.photosAfter?.[0] ?? sh.photosBefore?.[0]
-                  return thumb ? (
-                    <img src={thumb} className={s.thumb} alt="" loading="lazy" decoding="async" />
-                  ) : null
-                })()}
-                <div className={s.right}>
-                  {sh.price != null && (
-                    <span className={s.price}>{fmtMoney(locale, sh.price)}</span>
-                  )}
-                  <StatusPill status={sh.status} />
-                  <span className={s.date}>{dayLabel(sh.receivedAt, locale)}</span>
-                </div>
-              </Link>
+            {names && group.pages.map(items => (
+              <HistoryPage key={items[0].id} items={items} names={names} debouncedQuery={debouncedQuery} />
             ))}
           </div>
         ))}

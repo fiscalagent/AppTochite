@@ -33,7 +33,7 @@ import {
   exportBackup,
   restoreBackup,
   mergeBackup,
-  buildSharpeningCSV,
+  loadSharpeningCSV,
   reviveDates,
   downloadBlob,
   updateLastBackupAt,
@@ -364,13 +364,9 @@ export default function BackupScreen() {
     let cancelled = false
     // eslint-disable-next-line react-hooks/set-state-in-effect -- эффект пересобирает CSV при изменении данных (lastBackupTick) или открытии секции
     setPreparingCsv(true)
-    Promise.all([db.clients.toArray(), db.sharpenings.orderBy('receivedAt').toArray()])
-      .then(([allClients, allSharpenings]) => {
+    loadSharpeningCSV(db)
+      .then(csv => {
         if (cancelled) return
-        const clients = allClients.filter(c => !c.deletedAt)
-        const sharpenings = allSharpenings.filter(s => !s.deletedAt)
-        const clientMap = new Map(clients.map(c => [c.id!, c.name]))
-        const csv = buildSharpeningCSV(sharpenings, clientMap)
         const filename = `apptochite-sharpenings-${todayStr()}.csv`
         // iOS Mail дропает text/csv вложения — text/plain прикрепляется корректно.
         // Numbers открывает файл по расширению .csv независимо от MIME-типа.

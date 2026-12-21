@@ -1,3 +1,4 @@
+import { countLive, clientNames } from '../db/sharpeningReads'
 import type { AppTochiteDB, Client, Sharpening, Stone, Steel, Knife, Meta } from '../db/instance'
 import type { Table } from 'dexie'
 import { GRIT_TABLE } from '../data/gritTable'
@@ -202,7 +203,7 @@ const SENTINEL_KEY = 'bk_sentinel'
 
 export async function writeSentinel(database: AppTochiteDB): Promise<void> {
   try {
-    const count = await database.sharpenings.filter(sh => !sh.deletedAt).count()
+    const count = await countLive(database, 'sharpenings')
     localStorage.setItem(SENTINEL_KEY, JSON.stringify({ sharpenings: count, updatedAt: new Date().toISOString() }))
   } catch { /* localStorage not available */ }
 }
@@ -1028,10 +1029,25 @@ export async function restoreBackup(
   )
 }
 
+export function loadSharpeningCSV(db: AppTochiteDB) {
+  return db.transaction('r', db.clients, db.sharpenings, async () => {
+    const names = await clientNames(db)
+    const csv = sharpeningCSVWriter(names)
+    await db.sharpenings.orderBy('receivedAt').each(csv.append)
+    return csv.finish()
+  })
+}
+
 export function buildSharpeningCSV(
   sharpenings: Sharpening[],
   clientMap: Map<number, string>
 ): string {
+  const csv = sharpeningCSVWriter(clientMap)
+  sharpenings.forEach(csv.append)
+  return csv.finish()
+}
+
+function sharpeningCSVWriter(clientMap: Map<number, string>) {
   const toDate = (d: Date | string | undefined) =>
     d ? (d instanceof Date ? d : new Date(d)).toLocaleDateString('ru') : ''
 
@@ -1043,7 +1059,8 @@ export function buildSharpeningCSV(
   const rows: (string | number | null | undefined)[][] = []
 
   // Защита: даже если коллер забыл отфильтровать, удалённые заточки в отчёт не попадут.
-  for (const sh of sharpenings.filter(s => !s.deletedAt)) {
+  function append(sh: Sharpening) {
+    if (sh.deletedAt) return
     const base = [
       sh.id,
       toDate(sh.receivedAt),
@@ -1067,5 +1084,5 @@ export function buildSharpeningCSV(
     }
   }
 
-  return buildCSV([headers, ...rows])
+  return { append, finish: () => buildCSV([headers, ...rows]) }
 }

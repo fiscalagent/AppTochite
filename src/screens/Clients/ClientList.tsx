@@ -1,3 +1,4 @@
+import { clientCounts } from '../../db/sharpeningReads'
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useLiveQuery } from 'dexie-react-hooks'
@@ -9,7 +10,7 @@ import { useVersionCheck } from '../../hooks/useVersionCheck'
 import { track } from '../../services/analytics'
 import { useT, useLocale } from '../../i18n'
 import type { Locale } from '../../i18n/locale'
-import type { Client, SharpeningStatus } from '../../db/instance'
+import type { Client } from '../../db/instance'
 import s from './ClientList.module.css'
 import AppLogo from '../../components/AppLogo/AppLogo'
 import InstallBanner from '../../components/InstallNudge/InstallBanner'
@@ -104,28 +105,10 @@ export default function ClientList() {
   }
   const otherLocale: Locale = locale === 'ru' ? 'en' : 'ru'
   const rows = useLiveQuery<ClientRow[]>(async () => {
-    // Счётчики по клиенту берём через compound-индекс [clientId+status] ключами
-    // (.keys(), без десериализации значений) — иначе пришлось бы гонять
-    // sharpenings.toArray() целиком, включая все фото «до/после» в base64,
-    // только чтобы посчитать три циферки. Индекс не знает про deletedAt, поэтому
-    // мягко удалённые (обычно единицы — TTL корзины 3 дня) вычитаем отдельно.
-    const [allClients, statusKeys, deletedSharpenings] = await Promise.all([
-      db.clients.orderBy('name').toArray(),
-      db.sharpenings.orderBy('[clientId+status]').keys() as unknown as Promise<[number, SharpeningStatus][]>,
-      db.sharpenings.where('deletedAt').above(new Date(0)).toArray(),
+    const [clients, counts] = await Promise.all([
+      db.clients.orderBy('name').filter(c => !c.deletedAt).toArray(),
+      clientCounts(db),
     ])
-    const clients = allClients.filter(c => !c.deletedAt)
-
-    const counts = new Map<number, { count: number; accepted: number; done: number }>()
-    const bump = (clientId: number, status: SharpeningStatus, delta: number) => {
-      const c = counts.get(clientId) ?? { count: 0, accepted: 0, done: 0 }
-      c.count += delta
-      if (status === 'accepted') c.accepted += delta
-      else if (status === 'done') c.done += delta
-      counts.set(clientId, c)
-    }
-    for (const [clientId, status] of statusKeys) bump(clientId, status, 1)
-    for (const sh of deletedSharpenings) bump(sh.clientId, sh.status, -1)
 
     // «Я» — всегда первый
     const sorted = [

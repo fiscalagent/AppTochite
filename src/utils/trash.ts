@@ -12,10 +12,13 @@ export async function softDeleteClient(database: AppTochiteDB, clientId: number)
     const client = await database.clients.get(clientId)
     if (!client || client.isSelf) return
     await database.clients.update(clientId, { deletedAt: now, deletedBatchId: batchId, updatedAt: now })
-    const sharpenings = await database.sharpenings.where('clientId').equals(clientId).toArray()
-    for (const sh of sharpenings) {
-      if (sh.deletedAt || sh.id == null) continue
-      await database.sharpenings.update(sh.id, { deletedAt: now, deletedBatchId: batchId, updatedAt: now })
+    const ids = await database.sharpenings.where('clientId').equals(clientId).primaryKeys()
+    for (const id of ids) {
+      await database.sharpenings.where(':id').equals(id).modify(sh => {
+        if (sh.deletedAt) return false
+        sh.deletedAt = sh.updatedAt = now
+        sh.deletedBatchId = batchId
+      })
     }
   })
   return batchId
@@ -28,26 +31,34 @@ export async function softDeleteSharpening(database: AppTochiteDB, sharpeningId:
   return batchId
 }
 
+// deletedBatchId не индексирован. Не меняем индекс deletedAt во время обхода.
+// Список ключей собирается внутри той же транзакции, что и запись.
+async function batchKeys(database: AppTochiteDB, batchId: string) {
+  const clients: number[] = []
+  const sharpenings: { id: number; clientId: number }[] = []
+  await database.clients.where('deletedAt').above(new Date(0)).each(c => {
+    if (c.deletedBatchId === batchId && c.id != null) clients.push(c.id)
+  })
+  await database.sharpenings.where('deletedAt').above(new Date(0)).each(s => {
+    if (s.deletedBatchId === batchId && s.id != null) sharpenings.push({ id: s.id, clientId: s.clientId })
+  })
+  return { clients, sharpenings }
+}
+
 export async function restoreBatch(database: AppTochiteDB, batchId: string): Promise<{ blocked: number }> {
-  const now = new Date()
+  const changes = { deletedAt: undefined, deletedBatchId: undefined, updatedAt: new Date() }
   return database.transaction('rw', [database.clients, database.sharpenings], async () => {
-    const clients = await database.clients.where('deletedAt').above(new Date(0)).toArray()
-    for (const c of clients) {
-      if (c.deletedBatchId === batchId && c.id != null) {
-        await database.clients.update(c.id, { deletedAt: undefined, deletedBatchId: undefined, updatedAt: now })
-      }
-    }
+    const { clients, sharpenings } = await batchKeys(database, batchId)
+    for (const id of clients) await database.clients.update(id, changes)
     let blocked = 0
-    const sharpenings = await database.sharpenings.where('deletedAt').above(new Date(0)).toArray()
-    for (const s of sharpenings) {
-      if (s.deletedBatchId === batchId && s.id != null) {
-        const client = await database.clients.get(s.clientId)
-        if (!client || client.deletedAt) {
-          blocked++
-          continue
-        }
-        await database.sharpenings.update(s.id, { deletedAt: undefined, deletedBatchId: undefined, updatedAt: now })
+    const active = new Map<number, boolean>()
+    for (const { id, clientId } of sharpenings) {
+      if (!active.has(clientId)) {
+        const client = await database.clients.get(clientId)
+        active.set(clientId, !!client && !client.deletedAt)
       }
+      if (!active.get(clientId)) blocked++
+      else await database.sharpenings.update(id, changes)
     }
     return { blocked }
   })
@@ -55,81 +66,57 @@ export async function restoreBatch(database: AppTochiteDB, batchId: string): Pro
 
 export async function purgeBatch(database: AppTochiteDB, batchId: string): Promise<void> {
   await database.transaction('rw', [database.clients, database.sharpenings], async () => {
-    const clients = await database.clients.where('deletedAt').above(new Date(0)).toArray()
-    for (const c of clients) {
-      if (c.deletedBatchId === batchId && c.id != null) {
-        await database.clients.delete(c.id)
-      }
-    }
-    const sharpenings = await database.sharpenings.where('deletedAt').above(new Date(0)).toArray()
-    for (const s of sharpenings) {
-      if (s.deletedBatchId === batchId && s.id != null) {
-        await database.sharpenings.delete(s.id)
-      }
-    }
+    const { clients, sharpenings } = await batchKeys(database, batchId)
+    await database.clients.bulkDelete(clients)
+    await database.sharpenings.bulkDelete(sharpenings.map(s => s.id))
   })
 }
 
 export async function purgeExpired(database: AppTochiteDB, now: Date = new Date()): Promise<number> {
   const threshold = new Date(now.getTime() - TRASH_TTL_MS)
-  let purged = 0
-  await database.transaction('rw', [database.clients, database.sharpenings], async () => {
-    const expiredClients = await database.clients.where('deletedAt').between(new Date(0), threshold, true, true).toArray()
-    for (const c of expiredClients) {
-      if (c.id != null) {
-        await database.clients.delete(c.id)
-        purged++
-      }
-    }
-    const expiredSharpenings = await database.sharpenings.where('deletedAt').between(new Date(0), threshold, true, true).toArray()
-    for (const s of expiredSharpenings) {
-      if (s.id != null) {
-        await database.sharpenings.delete(s.id)
-        purged++
-      }
-    }
+  return database.transaction('rw', [database.clients, database.sharpenings], async () => {
+    const clients = await database.clients.where('deletedAt').between(new Date(0), threshold, true, true).primaryKeys()
+    const sharpenings = await database.sharpenings.where('deletedAt').between(new Date(0), threshold, true, true).primaryKeys()
+    await database.clients.bulkDelete(clients)
+    await database.sharpenings.bulkDelete(sharpenings)
+    return clients.length + sharpenings.length
   })
-  return purged
 }
 
 export interface TrashGroup {
   batchId: string
   deletedAt: Date
   expiresAt: Date
-  client?: Client
-  sharpenings: Sharpening[]
+  client?: Pick<Client, 'name'>
+  sharpenings: Pick<Sharpening, 'knifeBrand'>[]
 }
 
 export async function listTrashGroups(database: AppTochiteDB): Promise<TrashGroup[]> {
-  const [clients, sharpenings] = await Promise.all([
-    database.clients.where('deletedAt').above(new Date(0)).toArray(),
-    database.sharpenings.where('deletedAt').above(new Date(0)).toArray(),
-  ])
   const map = new Map<string, TrashGroup>()
-  for (const c of clients) {
-    if (!c.deletedBatchId || !c.deletedAt) continue
-    const g = map.get(c.deletedBatchId) ?? {
+  await database.clients.where('deletedAt').above(new Date(0)).each(c => {
+    if (!c.deletedBatchId || !c.deletedAt) return
+    const g: TrashGroup = map.get(c.deletedBatchId) ?? {
       batchId: c.deletedBatchId,
       deletedAt: c.deletedAt,
       expiresAt: new Date(c.deletedAt.getTime() + TRASH_TTL_MS),
       sharpenings: [],
     }
-    g.client = c
+    g.client = { name: c.name }
     if (c.deletedAt < g.deletedAt) g.deletedAt = c.deletedAt
     map.set(c.deletedBatchId, g)
-  }
-  for (const s of sharpenings) {
-    if (!s.deletedBatchId || !s.deletedAt) continue
-    const g = map.get(s.deletedBatchId) ?? {
+  })
+  await database.sharpenings.where('deletedAt').above(new Date(0)).each(s => {
+    if (!s.deletedBatchId || !s.deletedAt) return
+    const g: TrashGroup = map.get(s.deletedBatchId) ?? {
       batchId: s.deletedBatchId,
       deletedAt: s.deletedAt,
       expiresAt: new Date(s.deletedAt.getTime() + TRASH_TTL_MS),
       sharpenings: [],
     }
-    g.sharpenings.push(s)
+    g.sharpenings.push({ knifeBrand: s.knifeBrand })
     if (s.deletedAt < g.deletedAt) g.deletedAt = s.deletedAt
     map.set(s.deletedBatchId, g)
-  }
+  })
   for (const g of map.values()) {
     g.expiresAt = new Date(g.deletedAt.getTime() + TRASH_TTL_MS)
   }

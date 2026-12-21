@@ -1,6 +1,6 @@
+import { knifeFrequency } from '../../db/sharpeningReads'
 import { useState, useEffect, useRef, useMemo } from 'react'
 import { useNavigate, useParams, useSearchParams, useLocation } from 'react-router-dom'
-import Dexie from 'dexie'
 import { useLiveQuery } from 'dexie-react-hooks'
 import { db, type SharpeningStone } from '../../db/instance'
 import { fromFepa, fromJis, fromMk, fromMicrons } from '../../data/gritTable'
@@ -425,32 +425,15 @@ export default function SharpeningForm() {
     }
   }
 
-  const clients = useLiveQuery(() => db.clients.orderBy('name').toArray().then(arr => arr.filter(c => !c.deletedAt)), [])
+  const clients = useLiveQuery(() => db.clients.orderBy('name').filter(c => !c.deletedAt).toArray(), [])
   // Единый запрос к db.knives — раньше он читался дважды (здесь и в
   // knifeSuggestions ниже) на каждое изменение таблицы. Полные записи нужны для
   // автоподстановки стали при выборе ножа (applyKnife); отсюда же выводим
   // алфавитный список брендов для подсказок.
   const allKnivesRaw = useLiveQuery(() => db.knives.orderBy('brand').toArray(), [])
   const allKnives = useMemo(() => allKnivesRaw ?? [], [allKnivesRaw])
-  // Частота брендов по клиенту — через compound-индекс [clientId+knifeBrand]
-  // ключами (.keys()), без десериализации записей заточек (там base64-фото).
-  // Индекс не знает про deletedAt, поэтому мягко удалённые (обычно единицы)
-  // вычитаем отдельным дешёвым запросом.
-  const clientKnifeFrequency = useLiveQuery(async () => {
-    if (!clientId) return null
-    const pairs = await db.sharpenings
-      .where('[clientId+knifeBrand]')
-      .between([clientId, Dexie.minKey], [clientId, Dexie.maxKey])
-      .keys() as unknown as [number, string][]
-    const freq = new Map<string, number>()
-    for (const [, brand] of pairs) freq.set(brand, (freq.get(brand) ?? 0) + 1)
-    if (freq.size > 0) {
-      const deleted = await db.sharpenings.where('deletedAt').above(new Date(0))
-        .and(sh => sh.clientId === clientId).toArray()
-      for (const sh of deleted) freq.set(sh.knifeBrand, (freq.get(sh.knifeBrand) ?? 0) - 1)
-    }
-    return freq
-  }, [clientId])
+  const clientKnifeFrequency = useLiveQuery(async () =>
+    clientId ? knifeFrequency(db, clientId) : null, [clientId])
   const knifeSuggestions = useMemo(() => {
     const allBrands = [...new Set(allKnives.map(k => k.brand))]
     if (clientKnifeFrequency) {
