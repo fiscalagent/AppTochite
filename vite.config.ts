@@ -12,6 +12,13 @@ export default defineConfig(({ mode }) => {
     base: isCapacitor ? './' : '/AppTochite/',
     plugins: [
       react(),
+      ...(isCapacitor ? [{
+        name: 'android-startup',
+        transformIndexHtml: {
+          order: 'pre' as const,
+          handler: (html: string) => html.replace('/src/main.tsx', '/src/androidStartup.ts'),
+        },
+      }] : []),
       ...(isCapacitor
         ? []
         : [
