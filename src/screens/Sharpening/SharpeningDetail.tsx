@@ -2,7 +2,7 @@ import { useState, useEffect, useRef } from 'react'
 import { createPortal } from 'react-dom'
 import { Link, useNavigate, useParams, useLocation, useBlocker } from 'react-router-dom'
 import { useLiveQuery } from 'dexie-react-hooks'
-import { db, type SharpeningStone, type Stone, type GritSource, MK_VALUES, stoneDisplayName, compareStonesForSort } from '../../db/instance'
+import { db, type Sharpening, type SharpeningStone, type Stone, type GritSource, MK_VALUES, stoneDisplayName, compareStonesForSort } from '../../db/instance'
 import { trackSharpening, track } from '../../services/analytics'
 import { getCanInstall } from '../../utils/installPrompt'
 import { isIosInstallable } from '../../utils/platform'
@@ -114,13 +114,26 @@ function formatDate(date: Date | string, locale: Locale) {
 
 export default function SharpeningDetail() {
   const { id } = useParams()
+  const { t } = useLocale()
+  const sh = useLiveQuery(async () => (await db.sharpenings.get(Number(id))) ?? null, [id])
+  if (sh && sh.id !== Number(id)) return null
+  if (sh === undefined) return null
+  if (sh === null || sh.deletedAt) return (
+    <div style={{ padding: 16, color: 'var(--text-300)' }}>{t.sharpening.notFound}</div>
+  )
+
+  return <SharpeningDetailContent key={id} sh={sh} />
+}
+
+function SharpeningDetailContent({ sh }: { sh: Sharpening }) {
+  const { id } = useParams()
   const navigate = useNavigate()
   const location = useLocation()
   const sharpeningId = Number(id)
   const { showToast, setRaisedMode } = useToast()
   const { requestBackup } = useAutoBackup()
   const { t, locale } = useLocale()
-  const { openCamera, openGallery } = useCamera()
+  const { openCamera, openGallery, processing, failed, isProcessing } = useCamera()
 
   // Пришли сюда сразу после «Принять в заточку» (Z-1 → Z-2)?
   // Тогда «назад» (верхняя ◀ и аппаратная) ведёт на Z-1 этой заточки, а не на список.
@@ -155,13 +168,13 @@ export default function SharpeningDetail() {
   const [carryPhotos, setCarryPhotos] = useState(false)
 
   // Editable sharpening fields
-  const [angle, setAngle] = useState('')
-  const [microbevel, setMicrobevel] = useState(false)
-  const [microbevelAngle, setMicrobevelAngle] = useState('')
-  const [selectedStones, setSelectedStones] = useState<SharpeningStone[]>([])
+  const [angle, setAngle] = useState(sh.angle != null ? String(sh.angle) : '')
+  const [microbevel, setMicrobevel] = useState(sh.microbevelAngle != null)
+  const [microbevelAngle, setMicrobevelAngle] = useState(sh.microbevelAngle != null ? String(sh.microbevelAngle) : '')
+  const [selectedStones, setSelectedStones] = useState<SharpeningStone[]>(sh.stones ?? [])
   const [stoneInput, setStoneInput] = useState('')
-  const [comment, setComment] = useState('')
-  const [photosAfter, setPhotosAfter] = useState<string[]>([])
+  const [comment, setComment] = useState(sh.comment ?? '')
+  const [photosAfter, setPhotosAfter] = useState<string[]>(sh.photosAfter ?? [])
   const [saving, setSaving] = useState(false)
 
   // New stone modal
@@ -191,31 +204,11 @@ export default function SharpeningDetail() {
   useEffect(() => { awaitingListFieldRef.current = awaitingListField }, [awaitingListField])
   useEffect(() => { awaitingCancelConfirmRef.current = awaitingCancelConfirm }, [awaitingCancelConfirm])
 
-  // ?? null: get() для отсутствующей записи отдаёт undefined — неотличимо от
-  // «ещё грузится». null явно означает «записи нет» и включает ветку not-found.
-  const sh = useLiveQuery(async () => (await db.sharpenings.get(sharpeningId)) ?? null, [sharpeningId])
-  const client = useLiveQuery(
-    () => sh ? db.clients.get(sh.clientId) : undefined,
-    [sh?.clientId]
-  )
+  const client = useLiveQuery(() => db.clients.get(sh.clientId), [sh.clientId])
   const stoneSuggestions = useLiveQuery(async () => {
     const items = await db.stones.toArray().then(arr => arr.sort(compareStonesForSort))
     return items.map(st => stoneDisplayName(st))
   }, []) ?? []
-
-  // Initialise editable state once from DB (guard prevents resetting user edits on live-query refires)
-  const initialized = useRef(false)
-  useEffect(() => { initialized.current = false }, [sharpeningId])
-  useEffect(() => {
-    if (!sh || initialized.current) return
-    setAngle(sh.angle != null ? String(sh.angle) : '')
-    setMicrobevel(sh.microbevelAngle != null)
-    setMicrobevelAngle(sh.microbevelAngle != null ? String(sh.microbevelAngle) : '')
-    setSelectedStones(sh.stones ?? [])
-    setComment(sh.comment ?? '')
-    setPhotosAfter(sh.photosAfter ?? [])
-    initialized.current = true
-  }, [sh])
 
   useEffect(() => { stoneInputRef.current = stoneInput }, [stoneInput])
   useEffect(() => { selectedStonesRef.current = selectedStones }, [selectedStones])
@@ -559,7 +552,7 @@ export default function SharpeningDetail() {
   }
 
   async function handleSave() {
-    if (saving) return
+    if (saving || processing || isProcessing()) return
     setSaving(true)
     try {
       await db.sharpenings.update(sharpeningId, {
@@ -579,7 +572,7 @@ export default function SharpeningDetail() {
   }
 
   async function handleMarkDone() {
-    if (saving) return
+    if (saving || processing || isProcessing()) return
     setSaving(true)
     try {
       const doneAt = new Date()
@@ -626,7 +619,19 @@ export default function SharpeningDetail() {
   // успевал перерендерить `sh` после первого db-обновления).
   async function handleRemovePhotoBefore(index: number) {
     await db.sharpenings.where(':id').equals(sharpeningId).modify(s => {
-      const updated = (s.photosBefore ?? []).filter((_, i) => i !== index)
+      // При двух быстрых нажатиях индекс второго кадра мог сдвинуться.
+      const current = s.photosBefore ?? []
+      const target = sh.photosBefore?.[index]
+      if (!target || s.deletedAt || s.guid !== sh.guid) return false
+      // Нельзя угадывать экземпляр одинакового фото по изменившемуся индексу.
+      if (current.length !== sh.photosBefore?.length &&
+          sh.photosBefore?.indexOf(target) !== sh.photosBefore?.lastIndexOf(target)) return false
+      let position = index
+      if (current[index] !== target) {
+        position = current.indexOf(target)
+        if (position < 0 || current.lastIndexOf(target) !== position) return false
+      }
+      const updated = current.filter((_, i) => i !== position)
       s.photosBefore = updated.length ? updated : undefined
       s.updatedAt = new Date()
     })
@@ -640,11 +645,6 @@ export default function SharpeningDetail() {
     navigate(-1)
   }
 
-  if (sh === undefined) return null
-  if (sh === null || sh.deletedAt) return (
-    <div style={{ padding: 16, color: 'var(--text-300)' }}>{t.sharpening.notFound}</div>
-  )
-
   const isCoverAfter = photosAfter.length > 0
   const sharePhotos: SharePhoto[] = [
     ...(sh.photosBefore ?? []).map(b64 => ({ b64, label: t.sharpening.photoBeforeBadge })),
@@ -653,7 +653,7 @@ export default function SharpeningDetail() {
   const hasPhotos = (sh.photosBefore?.length ?? 0) > 0 || photosAfter.length > 0
 
   function goRepeat() {
-    if (!sh) return
+    if (!sh || processing || isProcessing() || saving) return
     navigate('/sharpenings/new', {
       state: {
         repeat: {
@@ -761,7 +761,7 @@ export default function SharpeningDetail() {
                 const isCover = !isCoverAfter && i === 0
                 return (
                   <div key={i} className={s.photoWrapper}>
-                    <img
+                    <img loading="lazy" decoding="async"
                       src={src}
                       className={`${s.photoImg} ${isCover ? s.photoImgCover : ''}`}
                       alt=""
@@ -949,7 +949,7 @@ export default function SharpeningDetail() {
             <div className={s.photoThumbs}>
               {photosAfter.map((src, i) => (
                 <div key={i} className={`${s.photoThumb} ${i === 0 ? s.photoThumbCover : ''}`}>
-                  <img
+                  <img loading="lazy" decoding="async"
                     src={src}
                     alt=""
                     onClick={() => setLightbox({ photos: photosAfter, index: i })}
@@ -957,6 +957,7 @@ export default function SharpeningDetail() {
                   {i === 0 && <span className={s.coverBadge}>{t.sharpening.cover}</span>}
                   <button
                     className={s.photoRemoveSm}
+                    disabled={saving}
                     onClick={() => setPhotosAfter(prev => prev.filter((_, j) => j !== i))}
                   >×</button>
                 </div>
@@ -965,27 +966,28 @@ export default function SharpeningDetail() {
           )}
           <button
             className={s.photoAddBtn}
-            disabled={photosAfter.length >= PHOTO_LIMIT}
+            disabled={processing || saving || photosAfter.length >= PHOTO_LIMIT}
             onClick={() => setPickerOpen(true)}
           >
             <span className={s.photoAddIcon}><IconCamera /></span>
-            {photosAfter.length >= PHOTO_LIMIT ? t.sharpening.photoLimit : t.sharpening.addPhoto}
+            {processing ? t.components.photoProcessing : photosAfter.length >= PHOTO_LIMIT ? t.sharpening.photoLimit : t.sharpening.addPhoto}
           </button>
+          {failed && <p role="alert">{t.components.photoError}</p>}
         </div>
 
         {/* Action buttons */}
         <div className={s.actionBtns}>
           {sh.status === 'accepted' ? (
             <div className={s.btnRow}>
-              <button className={s.saveBtn} onClick={handleSave} disabled={saving}>
+              <button className={s.saveBtn} onClick={handleSave} disabled={saving || processing}>
                 {saving ? '…' : t.common.save}
               </button>
-              <button className={s.doneBtn} onClick={handleMarkDone} disabled={saving}>
+              <button className={s.doneBtn} onClick={handleMarkDone} disabled={saving || processing}>
                 {saving ? '…' : t.sharpening.markDone}
               </button>
             </div>
           ) : (
-            <button className={s.saveBtn} onClick={handleSave} disabled={saving} style={{ width: '100%' }}>
+            <button className={s.saveBtn} onClick={handleSave} disabled={saving || processing} style={{ width: '100%' }}>
               {saving ? t.sharpening.saving : t.common.save}
             </button>
           )}
@@ -994,13 +996,14 @@ export default function SharpeningDetail() {
 
       {/* Share */}
       {hasPhotos && (
-        <button className={s.reportBtn} onClick={() => setShareMenuOpen(true)}>
+        <button className={s.reportBtn} disabled={processing || saving} onClick={() => setShareMenuOpen(true)}>
           {t.sharpening.sharePhoto}
         </button>
       )}
 
       <div
         className={s.repeatBtn}
+        aria-disabled={processing || saving}
         role="button"
         tabIndex={0}
         onClick={goRepeat}

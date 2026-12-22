@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useLiveQuery } from 'dexie-react-hooks'
 import QRCode from 'qrcode'
 import { db, type Client } from '../../db/instance'
-import { downloadBlob } from '../../utils/backup'
+import { context, downloadPhoto, encodeCanvas, queuePhoto } from '../../utils/photoProcessing'
 import { buildVCard } from '../../utils/vcard'
 import { shareFilesNative } from '../../utils/nativeShare'
 import { uuid } from '../../utils/uuid'
@@ -12,7 +12,7 @@ import { useToast } from '../../components/Toast/ToastContext'
 import Avatar from '../../components/Avatar/Avatar'
 import PhotoLightbox from '../../components/PhotoLightbox/PhotoLightbox'
 import PhotoSourceSheet from '../../components/PhotoSourceSheet/PhotoSourceSheet'
-import { pickAvatarFile } from '../../hooks/useCamera'
+import { useCamera } from '../../hooks/useCamera'
 import { useT } from '../../i18n'
 import s from './BusinessCardScreen.module.css'
 
@@ -31,15 +31,6 @@ const IconChevronLeft = () => (
     <polyline points="15 18 9 12 15 6"/>
   </svg>
 )
-
-function loadImage(src: string): Promise<HTMLImageElement> {
-  return new Promise((resolve, reject) => {
-    const img = new Image()
-    img.onload = () => resolve(img)
-    img.onerror = reject
-    img.src = src
-  })
-}
 
 function getInitials(name: string): string {
   return name
@@ -60,10 +51,10 @@ interface CardLabels {
 const CARD_W = 1050
 const CARD_H = 600
 
-async function renderBusinessCard(canvas: HTMLCanvasElement, client: Client, labels: CardLabels): Promise<void> {
+async function renderBusinessCard(canvas: HTMLCanvasElement, client: Client, labels: CardLabels, avatar: HTMLImageElement | null, cancelled: () => boolean): Promise<void> {
   canvas.width = CARD_W
   canvas.height = CARD_H
-  const ctx = canvas.getContext('2d')!
+  const ctx = context(canvas)
 
   const bg = ctx.createLinearGradient(0, 0, CARD_W, CARD_H)
   bg.addColorStop(0, '#1E1E24')
@@ -84,13 +75,12 @@ async function renderBusinessCard(canvas: HTMLCanvasElement, client: Client, lab
   const avatarCx = avatarX + avatarSize / 2
   const avatarCy = avatarY + avatarSize / 2
 
-  if (client.avatar) {
-    const img = await loadImage(client.avatar)
+  if (avatar) {
     ctx.save()
     ctx.beginPath()
     ctx.arc(avatarCx, avatarCy, avatarSize / 2, 0, Math.PI * 2)
     ctx.clip()
-    ctx.drawImage(img, avatarX, avatarY, avatarSize, avatarSize)
+    ctx.drawImage(avatar, avatarX, avatarY, avatarSize, avatarSize)
     ctx.restore()
   } else {
     ctx.fillStyle = '#1E3A5F'
@@ -178,12 +168,16 @@ async function renderBusinessCard(canvas: HTMLCanvasElement, client: Client, lab
   ctx.fill()
 
   const qrCanvas = document.createElement('canvas')
-  await QRCode.toCanvas(qrCanvas, buildVCard(client), {
-    width: qrSize,
-    margin: 0,
-    color: { dark: '#0F0F11', light: '#FFFFFF' },
-  })
-  ctx.drawImage(qrCanvas, qrBoxX + qrBoxPad, qrBoxY + qrBoxPad, qrSize, qrSize)
+  try {
+    await QRCode.toCanvas(qrCanvas, buildVCard(client), {
+      width: qrSize,
+      margin: 0,
+      color: { dark: '#0F0F11', light: '#FFFFFF' },
+    })
+    if (!cancelled()) ctx.drawImage(qrCanvas, qrBoxX + qrBoxPad, qrBoxY + qrBoxPad, qrSize, qrSize)
+  } finally {
+    qrCanvas.width = qrCanvas.height = 0
+  }
 }
 
 function normalizeTelegram(value: string): string | undefined {
@@ -217,6 +211,7 @@ export default function BusinessCardScreen() {
   const selfClient = useLiveQuery(() => db.clients.filter(c => c.isSelf).first(), [])
   const [client, setClient] = useState<Client | null>(null)
   const hydrated = useRef(false)
+  const { pickAvatarFile, processing } = useCamera()
   const [avatarSheetOpen, setAvatarSheetOpen] = useState(false)
   const [lightboxOpen, setLightboxOpen] = useState(false)
   const [sharing, setSharing] = useState(false)
@@ -231,14 +226,45 @@ export default function BusinessCardScreen() {
     }
   }, [selfClient])
 
+  const source = client?.avatar
+  const [avatar, setAvatar] = useState<{ source: string; image: HTMLImageElement }>()
+  const operation = useRef<AbortController | null>(null)
+  useLayoutEffect(() => () => operation.current?.abort(), [])
   useEffect(() => {
-    if (!client || !canvasRef.current) return
-    renderBusinessCard(canvasRef.current, client, {
-      phonePrefix: t.businessCard.phonePrefix,
-      telegramPrefix: t.businessCard.telegramPrefix,
-      watermark: 'AppTochite',
-    }).catch(() => {})
-  }, [client, t.businessCard.phonePrefix, t.businessCard.telegramPrefix])
+    if (!source) return
+    const image = new Image()
+    let cancelled = false
+    queuePhoto(async () => {
+      if (cancelled) return
+      image.src = source
+      await image.decode()
+      if (!cancelled) setAvatar({ source, image })
+    }).catch(() => { if (!cancelled) showToast(t.components.photoShareError) })
+    return () => {
+      cancelled = true
+      image.removeAttribute('src')
+    }
+  }, [source, showToast, t.components.photoShareError])
+
+  const labels = useMemo(() => ({
+    phonePrefix: t.businessCard.phonePrefix,
+    telegramPrefix: t.businessCard.telegramPrefix,
+    watermark: 'AppTochite',
+  }), [t.businessCard.phonePrefix, t.businessCard.telegramPrefix])
+  const [ready, setReady] = useState<{ client: Client; labels: CardLabels }>()
+  useLayoutEffect(() => {
+    const canvas = canvasRef.current
+    if (!client || !canvas || (source && avatar?.source !== source)) return
+    let cancelled = false
+    renderBusinessCard(canvas, client, labels, source && avatar ? avatar.image : null, () => cancelled)
+      .then(() => { if (!cancelled) setReady({ client, labels }) })
+      .catch(() => { if (!cancelled) showToast(t.components.photoShareError) })
+    return () => {
+      cancelled = true
+      canvas.width = canvas.height = 0
+    }
+  }, [client, labels, source, avatar, showToast, t.components.photoShareError])
+  const canShare = ready?.client === client && ready?.labels === labels
 
   function updateField<K extends keyof Client>(key: K, value: Client[K]) {
     setClient(c => c && { ...c, [key]: value })
@@ -251,17 +277,20 @@ export default function BusinessCardScreen() {
   }
 
   async function handleShare() {
-    if (!client?.id || !canvasRef.current) return
+    if (!client?.id || !canvasRef.current || !canShare || processing || operation.current) return
+    const controller = new AbortController()
+    operation.current = controller
     setSharing(true)
     try {
-      await db.clients.update(client.id, buildUpdatePayload(client, t.clients.selfName))
-      const blob = await new Promise<Blob>(res =>
-        canvasRef.current!.toBlob(b => res(b!), 'image/png')
-      )
+      const [blob] = await Promise.all([
+        encodeCanvas(canvasRef.current, 'image/png'),
+        db.clients.update(client.id, buildUpdatePayload(client, t.clients.selfName)),
+      ])
+      if (controller.signal.aborted) return
       const file = new File([blob], 'business-card.png', { type: 'image/png' })
 
       if (IS_CAPACITOR) {
-        await shareFilesNative([file])
+        await shareFilesNative([file], {}, controller.signal)
         track('business_card_shared', { method: 'share' }).catch(() => {})
       } else if (IS_LIKELY_MOBILE && navigator.share && navigator.canShare?.({ files: [file] })) {
         // Уникальное имя на каждый вызов — иначе повторный шаринг может показать
@@ -270,13 +299,18 @@ export default function BusinessCardScreen() {
         await navigator.share({ files: [webShareFile] })
         track('business_card_shared', { method: 'share' }).catch(() => {})
       } else {
-        downloadBlob(blob, 'business-card.png')
+        downloadPhoto(blob, 'business-card.png')
         track('business_card_shared', { method: 'download' }).catch(() => {})
       }
-    } catch {
-      // отменено пользователем
+    } catch (e) {
+      if (!controller.signal.aborted && !(e instanceof Error && (e.name === 'AbortError' || e.message === 'Share canceled'))) {
+        showToast(t.components.photoShareError)
+      }
     } finally {
-      setSharing(false)
+      if (!controller.signal.aborted) {
+        operation.current = null
+        setSharing(false)
+      }
     }
   }
 
@@ -296,16 +330,16 @@ export default function BusinessCardScreen() {
 
       <div className={s.avatarSection}>
         <button
-          className={s.avatarImgBtn}
+          className={s.avatarImgBtn} disabled={processing}
           onClick={() => client.avatar ? setLightboxOpen(true) : setAvatarSheetOpen(true)}
         >
           <Avatar name={client.name || '?'} size={72} photo={client.avatar} />
         </button>
-        <button className={s.avatarHintBtn} onClick={() => setAvatarSheetOpen(true)}>
+        <button className={s.avatarHintBtn} disabled={processing} onClick={() => setAvatarSheetOpen(true)}>
           <span className={s.avatarHint}>{client.avatar ? t.businessCard.changePhoto : t.businessCard.addPhoto}</span>
         </button>
         {client.avatar && (
-          <button className={s.avatarRemoveBtn} onClick={() => updateField('avatar', undefined)}>
+          <button className={s.avatarRemoveBtn} disabled={processing} onClick={() => updateField('avatar', undefined)}>
             {t.businessCard.removePhoto}
           </button>
         )}
@@ -365,12 +399,13 @@ export default function BusinessCardScreen() {
       </div>
 
       <div className={s.actions}>
-        <button className={s.shareBtn} onClick={handleShare} disabled={sharing}>
+        <button className={s.shareBtn} onClick={handleShare} disabled={!canShare || processing || sharing}>
           {sharing ? t.businessCard.sharing : t.businessCard.share}
         </button>
-        <button className={s.saveBtn} onClick={handleSave}>{t.businessCard.save}</button>
+        <button className={s.saveBtn} onClick={handleSave} disabled={processing}>{t.businessCard.save}</button>
       </div>
 
+      {processing && <p role="status">{t.components.photoProcessing}</p>}
       {avatarSheetOpen && (
         <PhotoSourceSheet
           onCamera={() => pickAvatarFile(true, b64 => updateField('avatar', b64))}

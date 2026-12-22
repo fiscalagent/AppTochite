@@ -5,7 +5,7 @@ import Avatar from '../../components/Avatar/Avatar'
 import ConfirmModal from '../../components/ConfirmModal/ConfirmModal'
 import PhotoSourceSheet from '../../components/PhotoSourceSheet/PhotoSourceSheet'
 import { useToast } from '../../components/Toast/ToastContext'
-import { pickAvatarFile } from '../../hooks/useCamera'
+import { useCamera } from '../../hooks/useCamera'
 import { softDeleteClient } from '../../utils/trash'
 import { uuid } from '../../utils/uuid'
 import { track } from '../../services/analytics'
@@ -20,6 +20,11 @@ const IconChevronLeft = () => (
 
 export default function ClientForm() {
   const { id } = useParams()
+  return <ClientFormContent key={id} />
+}
+
+function ClientFormContent() {
+  const { id } = useParams()
   const navigate = useNavigate()
   const t = useT()
   const { showToast } = useToast()
@@ -32,11 +37,14 @@ export default function ClientForm() {
   const [isSelf, setIsSelf] = useState(false)
   const [loading, setLoading] = useState(isEdit)
   const [confirmOpen, setConfirmOpen] = useState(false)
+  const { pickAvatarFile, processing } = useCamera()
   const [avatarSheetOpen, setAvatarSheetOpen] = useState(false)
 
   useEffect(() => {
     if (!id) return
+    let cancelled = false
     db.clients.get(Number(id)).then(client => {
+      if (cancelled) return
       if (!client || client.deletedAt) { navigate('/', { replace: true }); return }
       setName(client.name)
       setPhone(client.phone ?? '')
@@ -45,6 +53,7 @@ export default function ClientForm() {
       setIsSelf(client.isSelf)
       setLoading(false)
     })
+    return () => { cancelled = true }
   }, [id, navigate])
 
   function normalizeTelegram(value: string): string | undefined {
@@ -54,7 +63,7 @@ export default function ClientForm() {
   }
 
   async function handleSave() {
-    if (!name.trim()) return
+    if (processing || !name.trim()) return
     try {
       if (isEdit) {
         await db.clients.update(Number(id), {
@@ -104,12 +113,12 @@ export default function ClientForm() {
       </div>
 
       <div className={s.avatarSection}>
-        <button className={s.avatarBtn} onClick={() => setAvatarSheetOpen(true)}>
+        <button className={s.avatarBtn} disabled={processing} onClick={() => setAvatarSheetOpen(true)}>
           <Avatar name={name || '?'} size={72} photo={avatar} />
           <span className={s.avatarHint}>{avatar ? t.clients.changePhoto : t.clients.addPhoto}</span>
         </button>
         {avatar && (
-          <button className={s.avatarRemoveBtn} onClick={() => setAvatar(undefined)}>
+          <button className={s.avatarRemoveBtn} disabled={processing} onClick={() => setAvatar(undefined)}>
             {t.clients.removePhoto}
           </button>
         )}
@@ -146,7 +155,7 @@ export default function ClientForm() {
       </div>
 
       <div className={s.actions}>
-        <button className={s.saveBtn} onClick={handleSave} disabled={!name.trim()}>
+        <button className={s.saveBtn} onClick={handleSave} disabled={processing || !name.trim()}>
           {isEdit ? t.common.save : t.clients.addClientBtn}
         </button>
         {isEdit && !isSelf && (
@@ -164,6 +173,7 @@ export default function ClientForm() {
         onCancel={() => setConfirmOpen(false)}
       />
 
+      {processing && <p role="status">{t.components.photoProcessing}</p>}
       {avatarSheetOpen && (
         <PhotoSourceSheet
           onCamera={() => pickAvatarFile(true, setAvatar)}

@@ -1,3 +1,4 @@
+import * as photo from './utils/photoProcessing'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { createMemoryRouter, Outlet, RouterProvider } from 'react-router-dom'
@@ -47,6 +48,7 @@ async function renderAt(path: string) {
     { path: '/', element: <ClientList /> },
     { path: '/clients/new', element: <ClientForm /> },
     { path: '/clients/:id', element: <ClientCard /> },
+    { path: '/clients/:id/edit', element: <ClientForm /> },
     { path: '/sharpenings/new', element: <SharpeningForm /> },
     { path: '/sharpenings/:id', element: <SharpeningDetail /> },
     { path: '/history', element: <HistoryFeed /> },
@@ -272,4 +274,220 @@ it('appends history without rereading the first page and switches search on and 
   await waitFor(() => expect(rows()).toHaveLength(10))
   await act(async () => { await db.sharpenings.update(21, { deletedAt: new Date() }) })
   await waitFor(() => expect(rows()[0].textContent).toContain('Knife-20'))
+})
+
+function pendingPhoto() {
+  let resolve!: (value: string) => void
+  const promise = new Promise<string>(done => { resolve = done })
+  return { promise, resolve }
+}
+
+async function choosePhotos(count: number) {
+  await click(button(ru.sharpening.addPhoto))
+  await click(button(ru.components.chooseFromGallery, document.body))
+  const input = document.body.querySelector<HTMLInputElement>('input[type=file]')!
+  const files = Array.from({ length: count }, (_, i) => new File([String(i)], i + '.jpg'))
+  Object.defineProperty(input, 'files', { value: files })
+  await act(async () => input.dispatchEvent(new Event(count ? 'change' : 'cancel')))
+  expect(input.isConnected).toBe(false)
+}
+
+it('blocks premature acceptance and saves only successful photos in picker order', async () => {
+  const id = await db.clients.add({ name: 'Test', createdAt: new Date(), isSelf: false })
+  const router = await renderAt('/sharpenings/new?clientId=' + id)
+  await type(host.querySelector<HTMLInputElement>(`input[placeholder="${ru.sharpening.knifePlaceholder}"]`)!, 'Test')
+  await choosePhotos(0)
+  expect(button(ru.sharpening.accept).disabled).toBe(false)
+  const gate = pendingPhoto()
+  const convert = vi.spyOn(photo, 'convert').mockImplementation(async file => {
+    const name = (file as File).name
+    if (name === '0.jpg') return gate.promise
+    if (name === '1.jpg') throw Error('corrupt')
+    return name
+  })
+  await choosePhotos(6)
+  expect(convert).toHaveBeenCalledTimes(1)
+  expect(button(ru.sharpening.accept).disabled).toBe(true)
+  await click(button(ru.sharpening.accept))
+  expect(await db.sharpenings.count()).toBe(0)
+  await act(async () => gate.resolve('first'))
+  await waitFor(() => expect(host.textContent).toContain(ru.components.photoError))
+  expect(convert).toHaveBeenCalledTimes(5)
+  await click(button(ru.sharpening.accept))
+  await waitFor(() => expect(router.state.location.pathname).toMatch(/^\/sharpenings\/\d+$/))
+  const [sh] = await db.sharpenings.toArray()
+  expect(sh.photosBefore).toEqual(['first', '2.jpg', '3.jpg', '4.jpg'])
+  expect(sh.photosAfter).toBeUndefined()
+})
+
+it('preserves both groups on repeat, allows removal while processing and blocks early completion', async () => {
+  const clientId = await db.clients.add({ name: 'Test', createdAt: new Date(), isSelf: false })
+  const before = Array.from({ length: 5 }, (_, i) => 'before-' + i)
+  const id = await db.sharpenings.add({ clientId, knifeBrand: 'Knife', status: 'accepted', receivedAt: new Date(),
+    photosBefore: before, photosAfter: ['old', 'keep'] })
+  const router = await renderAt('/sharpenings/' + id)
+  await waitFor(() => expect(button(ru.sharpening.addPhoto)).toBeTruthy())
+  const gate = pendingPhoto()
+  vi.spyOn(photo, 'convert').mockReturnValueOnce(gate.promise).mockResolvedValueOnce('two').mockResolvedValueOnce('three').mockResolvedValueOnce('four')
+  await choosePhotos(4)
+  expect(button(ru.sharpening.markDone).disabled).toBe(true)
+  expect(button(ru.common.save).disabled).toBe(true)
+  await click(host.querySelector<HTMLButtonElement>('img[src="old"] + span + button')!)
+  await act(async () => gate.resolve('one'))
+  await choosePhotos(1)
+  await waitFor(() => expect(button(ru.sharpening.photoLimit).disabled).toBe(true))
+  await click(button(ru.common.save))
+  const after = ['keep', 'one', 'two', 'three', 'four']
+  expect((await db.sharpenings.get(id))?.photosAfter).toEqual(after)
+  await click(host.querySelector<HTMLInputElement>('[role=button] input[type=checkbox]')!)
+  await click(host.querySelector<HTMLElement>('[role=button]:has(input[type=checkbox])')!)
+  await waitFor(() => expect(router.state.location.pathname).toBe('/sharpenings/new'))
+  await click(button(ru.sharpening.accept))
+  await waitFor(() => expect(router.state.location.pathname).toMatch(/^\/sharpenings\/\d+$/))
+  const records = await db.sharpenings.toArray()
+  expect(records).toHaveLength(2)
+  for (const sh of records) expect(sh).toMatchObject({ clientId, photosBefore: before, photosAfter: after })
+})
+
+it('ignores a late result and stops the batch after changing sharpening', async () => {
+  const sh = { clientId: 1, knifeBrand: 'Knife', status: 'accepted' as const, receivedAt: new Date() }
+  await db.sharpenings.bulkAdd([{ ...sh, id: 1 }, { ...sh, id: 2, photosAfter: ['second'] }])
+  const router = await renderAt('/sharpenings/1')
+  await waitFor(() => expect(button(ru.sharpening.addPhoto)).toBeTruthy())
+  const gate = pendingPhoto()
+  const convert = vi.spyOn(photo, 'convert').mockReturnValue(gate.promise)
+  await choosePhotos(2)
+  await act(async () => { await router.navigate('/sharpenings/2') })
+  await waitFor(() => expect(host.querySelector('img[src="second"]')).toBeTruthy())
+  await act(async () => gate.resolve('late'))
+  expect(convert).toHaveBeenCalledTimes(1)
+  await click(button(ru.common.save))
+  expect((await db.sharpenings.get(2))?.photosAfter).toEqual(['second'])
+  expect((await db.sharpenings.get(1))?.photosAfter).toBeUndefined()
+})
+
+it('prepares ten photos once, renews activation and uses unique share names', async () => {
+  const photos = Array.from({ length: 10 }, (_, i) => 'source-' + i)
+  await db.sharpenings.add({ id: 1, clientId: 1, knifeBrand: 'K', status: 'done', receivedAt: new Date(),
+    photosBefore: photos.slice(0, 5), photosAfter: photos.slice(5) })
+  const watermark = vi.spyOn(photo, 'applyWatermark').mockImplementation(async p => new Blob([p]))
+  const share = vi.fn(async (_options: { files: File[] }) => {})
+  const activation = { isActive: false }
+  const nav = Object.create(navigator)
+  Object.defineProperties(nav, {
+    canShare: { value: () => true }, share: { value: share }, userActivation: { value: activation },
+  })
+  vi.stubGlobal('navigator', nav)
+  await renderAt('/sharpenings/1')
+  await waitFor(() => expect(button(ru.sharpening.sharePhoto)).toBeTruthy())
+  await click(button(ru.sharpening.sharePhoto))
+  await click(button(ru.sharpening.sendPhotos))
+  const send = () => click(button(ru.components.photoShareBtn(10), document.body))
+  await send()
+  expect(share).not.toHaveBeenCalled()
+  expect(document.body.textContent).toContain(ru.components.photoShareReady)
+  activation.isActive = true
+  await send()
+  expect(watermark.mock.calls.map(([p]) => p)).toEqual(photos)
+  await send()
+  const names = share.mock.calls.flatMap(([opts]) => opts.files.map(f => f.name))
+  expect(new Set(names).size).toBe(20)
+  await click(button(ru.components.photoShareDeselectAll, document.body))
+  await click(document.body.querySelector<HTMLImageElement>('body > div:not(:first-child) img[src="source-8"]')!)
+  await click(button(ru.components.photoReportShare, document.body))
+  expect(watermark).toHaveBeenLastCalledWith('source-8')
+  expect(share.mock.calls[2][0].files).toHaveLength(1)
+})
+
+it('removes the intended before photos on two rapid clicks and preserves the other group', async () => {
+  await db.sharpenings.add({ id: 1, clientId: 1, knifeBrand: 'K', status: 'done', receivedAt: new Date(),
+    photosBefore: ['a','b','c'], photosAfter: ['after'] })
+  await renderAt('/sharpenings/1')
+  await waitFor(() => expect(host.querySelector('img[src="a"]')).toBeTruthy())
+  const remove = (name: string) => host.querySelector<HTMLButtonElement>('img[src="' + name + '"] ~ button')!
+  await act(async () => { remove('a').click(); remove('b').click() })
+  await waitFor(() => expect(host.querySelector('img[src="b"]')).toBeNull())
+  expect(await db.sharpenings.get(1)).toMatchObject({ photosBefore: ['c'], photosAfter: ['after'] })
+})
+
+it('discards late report drawing and releases the preview on close', async () => {
+  await db.sharpenings.add({ id: 1, clientId: 1, knifeBrand: 'K', status: 'done', receivedAt: new Date(),
+    photosAfter: ['first', 'second'] })
+  const gate = pendingPhoto()
+  const drawImage = vi.fn()
+  vi.spyOn(photo, 'withImage').mockImplementation(async (source, draw) => {
+    if (source === 'first') await gate.promise
+    return draw({ naturalWidth: 200, naturalHeight: 100, src: source } as HTMLImageElement)
+  })
+  vi.spyOn(photo, 'context').mockReturnValue({
+    drawImage, fillRect: vi.fn(), fillText: vi.fn(),
+    createLinearGradient: () => ({ addColorStop: vi.fn() }),
+    getImageData: () => ({ data: new Uint8ClampedArray(4) }),
+  } as unknown as CanvasRenderingContext2D)
+  vi.spyOn(photo, 'encodeCanvas').mockResolvedValue(new Blob(['report']))
+  await renderAt('/sharpenings/1')
+  await waitFor(() => expect(button(ru.sharpening.sharePhoto)).toBeTruthy())
+  await click(button(ru.sharpening.sharePhoto))
+  await click(button(ru.sharpening.photoReport))
+  const preview = document.body.querySelector('canvas')!
+  expect(button(ru.components.photoReportPreparing, document.body).disabled).toBe(true)
+  await click([...document.body.querySelectorAll<HTMLImageElement>('img[src="second"]')].at(-1)!)
+  await act(async () => gate.resolve('done'))
+  await waitFor(() => expect(button(ru.components.photoReportShare, document.body).disabled).toBe(false))
+  expect(drawImage).toHaveBeenCalledTimes(1)
+  expect(drawImage.mock.calls[0][0].src).toBe('second')
+  await click(button(ru.common.cancel, document.body))
+  expect(preview.width + preview.height).toBe(0)
+})
+
+it('reopens the lightbox without retaining a previous index or scroll lock', async () => {
+  await db.sharpenings.add({ id: 1, clientId: 1, knifeBrand: 'K', status: 'done', receivedAt: new Date(),
+    photosBefore: ['a','b'] })
+  await renderAt('/sharpenings/1')
+  await waitFor(() => expect(host.querySelector('img[src="a"]')).toBeTruthy())
+  const press = async (key: string) => {
+    await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key })) })
+  }
+  const overflow = document.body.style.overflow
+  for (let i = 0; i < 10; i++) {
+    await click(host.querySelector<HTMLImageElement>('img[src="a"]')!)
+    expect(host.querySelectorAll('img[src="a"]')).toHaveLength(2)
+    await press('ArrowRight')
+    expect(host.querySelectorAll('img[src="b"]')).toHaveLength(2)
+    await press('Escape')
+    expect(host.querySelectorAll('img[src="b"]')).toHaveLength(1)
+    expect(document.body.style.overflow).toBe(overflow)
+  }
+})
+
+it('does not continue watermarking or sending after closing the share sheet', async () => {
+  await db.sharpenings.add({ id: 1, clientId: 1, knifeBrand: 'K', status: 'done', receivedAt: new Date(),
+    photosAfter: ['a', 'b'] })
+  const gate = pendingPhoto()
+  const watermark = vi.spyOn(photo, 'applyWatermark').mockImplementation(async () => new Blob([await gate.promise]))
+  const download = vi.spyOn(photo, 'downloadPhoto').mockImplementation(() => {})
+  await renderAt('/sharpenings/1')
+  await waitFor(() => expect(button(ru.sharpening.sharePhoto)).toBeTruthy())
+  await click(button(ru.sharpening.sharePhoto))
+  await click(button(ru.sharpening.sendPhotos))
+  await click(button(ru.components.photoShareBtn(2), document.body))
+  await click(button(ru.common.cancel, document.body))
+  await act(async () => gate.resolve('done'))
+  expect(watermark).toHaveBeenCalledTimes(1)
+  expect(download).not.toHaveBeenCalled()
+})
+
+it('retains the saved avatar when the replacement cannot be decoded', async () => {
+  await db.clients.add({ id: 1, name: 'Test', createdAt: new Date(), isSelf: false, avatar: 'original' })
+  vi.spyOn(photo, 'resizeAvatar').mockRejectedValueOnce(Error('corrupt'))
+  await renderAt('/clients/1/edit')
+  await waitFor(() => expect(host.querySelector('img[src="original"]')).toBeTruthy())
+  await click(host.querySelector<HTMLImageElement>('img[src="original"]')!)
+  await click(button(ru.components.chooseFromGallery, document.body))
+  const input = document.body.querySelector<HTMLInputElement>('input[type=file]')!
+  Object.defineProperty(input, 'files', { value: [new File(['bad'], 'bad.jpg')] })
+  await act(async () => input.dispatchEvent(new Event('change')))
+  expect(document.body.textContent).toContain(ru.components.photoError)
+  expect(host.querySelector('img[src="original"]')).toBeTruthy()
+  expect((await db.clients.get(1))?.avatar).toBe('original')
 })

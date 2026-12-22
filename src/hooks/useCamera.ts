@@ -1,171 +1,124 @@
+import { useLayoutEffect, useRef, useState } from 'react'
+import { convert, queuePhoto, resizeAvatar } from '../utils/photoProcessing'
+import { useT } from '../i18n'
+import { useToast } from '../components/Toast/ToastContext'
+
 export const PHOTO_COMPRESS_KEY = 'photo-compression'
-
-export function resizeAvatar(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const img = new Image()
-    const url = URL.createObjectURL(file)
-    img.onload = () => {
-      const size = 300
-      const canvas = document.createElement('canvas')
-      canvas.width = size
-      canvas.height = size
-      const min = Math.min(img.width, img.height)
-      const sx = (img.width - min) / 2
-      const sy = (img.height - min) / 2
-      canvas.getContext('2d')!.drawImage(img, sx, sy, min, min, 0, 0, size, size)
-      URL.revokeObjectURL(url)
-      resolve(canvas.toDataURL('image/jpeg', 0.8))
-    }
-    img.onerror = () => { URL.revokeObjectURL(url); reject() }
-    img.src = url
-  })
-}
-
-export function pickAvatarFile(capture: boolean, onDone: (b64: string) => void) {
-  const input = document.createElement('input')
-  input.type = 'file'
-  input.accept = 'image/*'
-  if (capture) input.setAttribute('capture', 'environment')
-  input.style.display = 'none'
-  document.body.appendChild(input)
-  const cleanup = () => {
-    if (document.body.contains(input)) document.body.removeChild(input)
-  }
-  input.onchange = () => {
-    const file = input.files?.[0]
-    cleanup()
-    if (!file) return
-    resizeAvatar(file)
-      .then(onDone)
-      .catch(() => {
-        const reader = new FileReader()
-        reader.onload = () => onDone(reader.result as string)
-        reader.readAsDataURL(file)
-      })
-  }
-  input.addEventListener('cancel', cleanup)
-  input.click()
-}
-
-function resizeImage(file: File, maxWidth: number, quality: number): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const img = new Image()
-    const url = URL.createObjectURL(file)
-    img.onload = () => {
-      const scale = Math.min(1, maxWidth / img.width)
-      const w = Math.round(img.width * scale)
-      const h = Math.round(img.height * scale)
-      const canvas = document.createElement('canvas')
-      canvas.width = w
-      canvas.height = h
-      canvas.getContext('2d')!.drawImage(img, 0, 0, w, h)
-      URL.revokeObjectURL(url)
-      resolve(canvas.toDataURL('image/jpeg', quality))
-    }
-    img.onerror = reject
-    img.src = url
-  })
-}
-
-function processFile(file: File, onDone: (b64: string) => void) {
-  const compressed = localStorage.getItem(PHOTO_COMPRESS_KEY) === 'on'
-  const quality = compressed ? 0.65 : 0.82
-  const maxWidth = compressed ? 1280 : 1920
-  resizeImage(file, maxWidth, quality)
-    .then(onDone)
-    .catch(() => {
-      const reader = new FileReader()
-      reader.onload = () => onDone(reader.result as string)
-      reader.readAsDataURL(file)
-    })
-}
-
-function pickFile(
-  capture: boolean,
-  onDone: (b64: string) => void,
-  options?: { multiple?: boolean; limit?: number; onExceeded?: () => void }
-) {
-  const input = document.createElement('input')
-  input.type = 'file'
-  input.accept = 'image/*'
-  if (capture) input.setAttribute('capture', 'environment')
-  if (options?.multiple) input.multiple = true
-  input.style.display = 'none'
-  // Must be in DOM for Android WebView to deliver the camera result without crashing.
-  document.body.appendChild(input)
-  const cleanup = () => {
-    if (document.body.contains(input)) document.body.removeChild(input)
-  }
-  input.onchange = () => {
-    const picked = input.files ? Array.from(input.files) : []
-    cleanup()
-    const { limit, onExceeded } = options ?? {}
-    const files = limit != null ? picked.slice(0, limit) : picked
-    if (limit != null && picked.length > limit) onExceeded?.()
-    files.forEach(file => processFile(file, onDone))
-  }
-  // Clean up if the user cancels without selecting a file.
-  input.addEventListener('cancel', cleanup)
-  input.click()
-}
-
-// В APK (`--mode capacitor`) фото берём нативным @capacitor/camera, а не <input
-// type=file>: системная камера/Photo Picker вместо «выбери приложение». Плагин
-// импортируется динамически и только в этой ветке — в PWA-сборке (MODE='production')
-// условие сворачивается в false, Rollup вырезает и ветку, и chunk плагина, бандл не
-// растёт. Результат прогоняется через тот же processFile → сжатие идентично web.
 const IS_CAPACITOR = import.meta.env.MODE === 'capacitor'
+type Source = () => Promise<Blob | string>
+type Done = (b64: string) => unknown
 
-async function nativeTakePhoto(onDone: (b64: string) => void) {
-  try {
-    const { Camera, CameraResultType, CameraSource } = await import('@capacitor/camera')
-    const photo = await Camera.getPhoto({
-      source: CameraSource.Camera,
-      resultType: CameraResultType.DataUrl,
-      quality: 90,
-      allowEditing: false,
-      correctOrientation: true,
+async function nativeSources(capture: boolean, limit: number): Promise<Source[]> {
+  const { Camera, CameraResultType, CameraSource } = await import('@capacitor/camera')
+  if (capture) {
+    // В 8.2.0 Uri оставляет файл в Pictures и копирует EXIF. DataUrl
+    // декодируем напрямую без промежуточного fetch → Blob → File.
+    const { dataUrl } = await Camera.getPhoto({
+      source: CameraSource.Camera, resultType: CameraResultType.DataUrl,
+      quality: 90, allowEditing: false, correctOrientation: true,
     })
-    if (!photo.dataUrl) return
-    const blob = await (await fetch(photo.dataUrl)).blob()
-    const file = new File([blob], 'photo.jpg', { type: blob.type || 'image/jpeg' })
-    processFile(file, onDone)
-  } catch {
-    // Отмена пользователем или отказ в разрешении — тихо игнорируем, как web-cancel.
+    if (!dataUrl) throw new Error('Missing camera result')
+    return [async () => dataUrl]
   }
-}
-
-// Camera.pickImages — деприкейтед в @capacitor/camera 8.1+ в пользу chooseFromGallery,
-// но остаётся рабочим и остаётся единственным путём получить сразу несколько фото за один
-// системный пикер (Android Photo Picker/iOS PHPicker) без миграции камеры на новый API.
-async function nativePickGalleryPhotos(onDone: (b64: string) => void, limit: number, onExceeded?: () => void) {
-  try {
-    const { Camera } = await import('@capacitor/camera')
-    const { photos } = await Camera.pickImages({ quality: 90, correctOrientation: true, limit })
-    const cap = Math.max(0, limit)
-    const picked = photos.slice(0, cap)
-    if (photos.length > cap) onExceeded?.()
-    for (const photo of picked) {
-      if (!photo.webPath) continue
-      const blob = await (await fetch(photo.webPath)).blob()
-      const file = new File([blob], 'photo.jpg', { type: blob.type || 'image/jpeg' })
-      processFile(file, onDone)
-    }
-  } catch {
-    // Отмена пользователем — тихо игнорируем.
-  }
+  const { photos } = await Camera.pickImages({ quality: 90, correctOrientation: true, limit })
+  return photos.map(({ webPath }) => async () => {
+    if (!webPath) throw new Error('Missing gallery URI')
+    const response = await fetch(webPath, { cache: 'no-store' })
+    if (!response.ok) throw new Error('Gallery read failed')
+    return response.blob()
+  })
 }
 
 export function useCamera() {
-  function openCamera(onDone: (b64: string) => void) {
-    if (IS_CAPACITOR) return void nativeTakePhoto(onDone)
-    pickFile(true, onDone)
+  const t = useT()
+  const { showToast } = useToast()
+  const [processing, setProcessing] = useState(false)
+  const [failed, setFailed] = useState(false)
+  const active = useRef<AbortController | null>(null)
+  const picker = useRef<HTMLInputElement | null>(null)
+
+  useLayoutEffect(() => () => {
+    active.current?.abort()
+    active.current = null
+    picker.current?.remove()
+    picker.current = null
+  }, [])
+
+  async function process(getSources: () => Promise<Source[]>, done: Done, limit: number, avatar: boolean, exceeded?: () => void) {
+    if (active.current || limit <= 0) return
+    const controller = new AbortController()
+    active.current = controller
+    const { signal } = controller
+    setProcessing(true)
+    setFailed(false)
+    let error = false
+    try {
+      const sources = await getSources()
+      if (signal.aborted) return
+      if (sources.length > limit) exceeded?.()
+      const compressed = !avatar && localStorage.getItem(PHOTO_COMPRESS_KEY) === 'on'
+      for (const load of sources.slice(0, limit)) {
+        if (signal.aborted) break
+        try {
+          const result = await queuePhoto(async () => {
+            if (signal.aborted) return
+            const source = await load()
+            if (signal.aborted) return
+            return avatar && typeof source !== 'string' ? resizeAvatar(source) : convert(source, compressed)
+          })
+          if (!signal.aborted && result) await done(result)
+        } catch {
+          error = true
+        }
+      }
+    } catch (e) {
+      // LegacyCameraFlow.USER_CANCELLED. Отказ в разрешении и ошибки чтения видимы.
+      error = !(e instanceof Error && e.message === 'User cancelled photos app')
+    } finally {
+      if (!signal.aborted) {
+        active.current = null
+        setProcessing(false)
+        setFailed(error)
+        if (error) showToast(t.components.photoError)
+      }
+    }
   }
 
-  function openGallery(onDone: (b64: string) => void, limit: number, onExceeded?: () => void) {
-    if (IS_CAPACITOR) return void nativePickGalleryPhotos(onDone, limit, onExceeded)
-    pickFile(false, onDone, { multiple: true, limit, onExceeded })
+  function pick(capture: boolean, done: Done, limit: number, avatar = false, exceeded?: () => void) {
+    if (active.current || limit <= 0) return
+    if (IS_CAPACITOR && !avatar) {
+      return void process(() => nativeSources(capture, limit), done, limit, false, exceeded)
+    }
+    // В старых WebView нет события cancel. Не блокируем форму до change.
+    picker.current?.remove()
+    const input = document.createElement('input')
+    picker.current = input
+    input.type = 'file'
+    input.accept = 'image/*'
+    input.multiple = !capture && !avatar
+    if (capture) input.setAttribute('capture', 'environment')
+    input.style.display = 'none'
+    document.body.appendChild(input)
+    function cleanup() {
+      if (picker.current === input) picker.current = null
+      input.remove()
+      input.onchange = input.oncancel = null
+    }
+    input.oncancel = cleanup
+    input.onchange = () => {
+      if (picker.current !== input) return
+      const files = Array.from(input.files ?? [])
+      cleanup()
+      if (files.length) void process(async () => files.map(file => async () => file), done, limit, avatar, exceeded)
+    }
+    try { input.click() } catch { cleanup(); showToast(t.components.photoError) }
   }
 
-  return { openCamera, openGallery }
+  return {
+    processing, failed,
+    isProcessing: () => active.current !== null,
+    openCamera: (done: Done) => pick(true, done, 1),
+    openGallery: (done: Done, limit: number, exceeded?: () => void) => pick(false, done, limit, false, exceeded),
+    pickAvatarFile: (capture: boolean, done: Done) => pick(capture, done, 1, true),
+  }
 }

@@ -33,6 +33,7 @@ async function blobToBase64(blob: Blob): Promise<string> {
 export async function shareFilesNative(
   files: File[],
   opts: { title?: string; text?: string } = {},
+  signal?: AbortSignal,
 ): Promise<void> {
   const { Filesystem, Directory } = await import('@capacitor/filesystem')
   const { Share } = await import('@capacitor/share')
@@ -41,12 +42,13 @@ export async function shareFilesNative(
   const dir = `share-${uuid()}`
   const uris: string[] = []
   for (const file of files) {
+    if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError')
     const data = await blobToBase64(file)
     const path = `${dir}/${file.name}`
-    await Filesystem.writeFile({ path, data, directory: Directory.Cache, recursive: true })
-    const { uri } = await Filesystem.getUri({ path, directory: Directory.Cache })
+    const { uri } = await Filesystem.writeFile({ path, data, directory: Directory.Cache, recursive: true })
     uris.push(uri)
   }
 
+  if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError')
   await Share.share({ ...opts, files: uris })
 }
