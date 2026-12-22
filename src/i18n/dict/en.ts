@@ -764,6 +764,10 @@ export const en = {
     storageRiskBackup: 'Make a backup',
     storageRiskDismiss: 'I understand the risk, later',
 
+    photoProcessing: 'Processing photos…',
+    photoError: 'One or more photos could not be added. Check the selection and try again.',
+    photoShareError: 'Could not prepare or share the image. Please try again.',
+    photoShareReady: 'Photos ready. Tap again to share.',
     takePhoto: 'Take photo',
     chooseFromGallery: 'Choose from gallery',
 

@@ -1,4 +1,5 @@
-import { useState, useEffect } from 'react'
+import { useRef, useLayoutEffect, useState, useEffect } from 'react'
+import { applyWatermark, queuePhoto, downloadPhoto } from '../../utils/photoProcessing'
 import { createPortal } from 'react-dom'
 import { startBlur } from '../../utils/modalBlur'
 import { track } from '../../services/analytics'
@@ -21,41 +22,14 @@ interface Props {
   onClose: () => void
 }
 
-async function applyWatermark(b64: string): Promise<Blob> {
-  return new Promise((resolve, reject) => {
-    const img = new Image()
-    img.onload = () => {
-      const canvas = document.createElement('canvas')
-      canvas.width = img.naturalWidth
-      canvas.height = img.naturalHeight
-      const ctx = canvas.getContext('2d')!
-      ctx.drawImage(img, 0, 0)
-
-      const w = canvas.width
-      const h = canvas.height
-      const fontSize = Math.round(w * 0.020)
-      const pad = Math.round(w * 0.032)
-
-      ctx.font = `300 ${fontSize}px system-ui, sans-serif`
-      ctx.textAlign = 'right'
-      ctx.textBaseline = 'bottom'
-      ctx.shadowColor = 'rgba(0,0,0,0.65)'
-      ctx.shadowBlur = Math.round(fontSize * 0.9)
-      ctx.fillStyle = 'rgba(255,255,255,0.38)'
-      ctx.fillText('@AppTochite', w - pad, h - pad)
-
-      canvas.toBlob(b => {
-        if (b) resolve(b)
-        else reject(new Error('toBlob failed'))
-      }, 'image/jpeg', 0.92)
-    }
-    img.onerror = reject
-    img.src = b64
-  })
-}
-
-export default function PhotoShareSheet({ photos, onClose }: Props) {
+export default function PhotoShareSheet({ photos: initialPhotos, onClose }: Props) {
   const t = useT()
+  // Индексы выбора привязаны к снимку при открытии, даже если изменится liveQuery.
+  const [photos] = useState(initialPhotos)
+  const [prepared, setPrepared] = useState<File[] | null>(null)
+  const [failed, setFailed] = useState(false)
+  const operation = useRef<AbortController | null>(null)
+  useLayoutEffect(() => () => operation.current?.abort(), [])
   const [selected, setSelected] = useState<Set<number>>(
     () => new Set(photos.map((_, i) => i))
   )
@@ -64,6 +38,9 @@ export default function PhotoShareSheet({ photos, onClose }: Props) {
   useEffect(() => startBlur(), [])
 
   function toggle(i: number) {
+    if (operation.current) return
+    setPrepared(null)
+    setFailed(false)
     setSelected(prev => {
       const next = new Set(prev)
       if (next.has(i)) next.delete(i)
@@ -75,48 +52,66 @@ export default function PhotoShareSheet({ photos, onClose }: Props) {
   const allSelected = selected.size === photos.length
 
   function toggleAll() {
+    if (operation.current) return
+    setPrepared(null)
+    setFailed(false)
     setSelected(allSelected ? new Set() : new Set(photos.map((_, i) => i)))
   }
 
   async function handleShare() {
     const indices = [...selected].sort((a, b) => a - b)
-    if (!indices.length) return
+    if (!indices.length || operation.current) return
+    const controller = new AbortController()
+    operation.current = controller
+    const { signal } = controller
     setSharing(true)
+    setFailed(false)
     try {
-      const blobs = await Promise.all(indices.map(i => applyWatermark(photos[i].b64)))
-      const files = blobs.map(
-        (b, j) => new File([b], `photo-${j + 1}.jpg`, { type: 'image/jpeg' })
-      )
-      if (IS_CAPACITOR) {
-        await shareFilesNative(files)
-        track('photo_shared', { method: 'share', count: files.length }).catch(() => {})
-      } else if (navigator.share && navigator.canShare?.({ files })) {
-        // Уникальное имя на каждый вызов: браузер стейджит Blob во временный файл,
-        // чтобы получить content:// URI для Android Sharesheet, и при одинаковом
-        // имени между вызовами получатель (Telegram/VK/Max) может получить старое
-        // содержимое вместо нового — тот же класс бага, что был в nativeShare.ts.
-        const webShareFiles = blobs.map(
-          (b, j) => new File([b], `photo-${j + 1}-${uuid()}.jpg`, { type: 'image/jpeg' })
-        )
-        await navigator.share({ files: webShareFiles })
-        track('photo_shared', { method: 'share', count: webShareFiles.length }).catch(() => {})
-      } else {
-        for (const file of files) {
-          const url = URL.createObjectURL(file)
-          const a = document.createElement('a')
-          a.href = url
-          a.download = file.name
-          document.body.appendChild(a)
-          a.click()
-          document.body.removeChild(a)
-          URL.revokeObjectURL(url)
+      const files: File[] = prepared ?? []
+      if (!prepared) {
+        for (const i of indices) {
+          const blob = await queuePhoto(async () => {
+            if (!signal.aborted) return applyWatermark(photos[i].b64)
+          })
+          if (!blob || signal.aborted) return
+          const suffix = IS_CAPACITOR ? '' : '-' + uuid()
+          files.push(new File([blob], `photo-${files.length + 1}${suffix}.jpg`, { type: 'image/jpeg' }))
         }
-        track('photo_shared', { method: 'download', count: files.length }).catch(() => {})
       }
-    } catch {
-      // cancelled
+      if (IS_CAPACITOR) {
+        await shareFilesNative(files, {}, signal)
+      } else if (navigator.share && navigator.canShare?.({ files })) {
+        // Долгая подготовка может исчерпать активацию первого нажатия.
+        // Повторное нажатие вызывает share синхронно, без обработки фото.
+        if (!prepared && navigator.userActivation?.isActive === false) {
+          setPrepared(files)
+          return
+        }
+        try {
+          await navigator.share({ files })
+        } catch (e) {
+          if (!prepared && e instanceof Error && e.name === 'NotAllowedError') {
+            setPrepared(files)
+            return
+          }
+          throw e
+        }
+      } else {
+        files.forEach((file, i) => downloadPhoto(file, `photo-${i + 1}.jpg`))
+        track('photo_shared', { method: 'download', count: files.length }).catch(() => {})
+        return
+      }
+      track('photo_shared', { method: 'share', count: files.length }).catch(() => {})
+    } catch (e) {
+      if (!signal.aborted && !(e instanceof Error && (e.name === 'AbortError' || e.message === 'Share canceled'))) {
+        setFailed(true)
+      }
     } finally {
-      setSharing(false)
+      if (!signal.aborted) {
+        if (prepared) setPrepared(null)
+        operation.current = null
+        setSharing(false)
+      }
     }
   }
 
@@ -125,7 +120,7 @@ export default function PhotoShareSheet({ photos, onClose }: Props) {
       <div className={s.sheet} onClick={e => e.stopPropagation()}>
         <div className={s.header}>
           <span className={s.title}>{t.components.photoShareTitle}</span>
-          <button className={s.toggleAll} onClick={toggleAll}>
+          <button className={s.toggleAll} disabled={sharing} onClick={toggleAll}>
             {allSelected ? t.components.photoShareDeselectAll : t.components.photoShareSelectAll}
           </button>
         </div>
@@ -137,13 +132,15 @@ export default function PhotoShareSheet({ photos, onClose }: Props) {
               className={`${s.cell} ${selected.has(i) ? s.cellSelected : ''}`}
               onClick={() => toggle(i)}
             >
-              <img src={p.b64} className={s.img} alt="" />
+              <img loading="lazy" decoding="async" src={p.b64} className={s.img} alt="" />
               <span className={s.badge}>{p.label}</span>
               {selected.has(i) && <span className={s.check}>✓</span>}
             </div>
           ))}
         </div>
 
+        {failed && <p role="alert">{t.components.photoShareError}</p>}
+        {prepared && !sharing && <p role="status">{t.components.photoShareReady}</p>}
         <button
           className={s.shareBtn}
           onClick={handleShare}

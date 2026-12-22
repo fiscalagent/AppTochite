@@ -131,7 +131,7 @@ export default function PhotoLightbox({ photos, initialIndex = 0, onClose }: Pro
         onTouchMove={handleTouchMove}
         onTouchEnd={handleTouchEnd}
       >
-        <img
+        <img decoding="async"
           key={index}
           src={photos[index]}
           className={s.img}

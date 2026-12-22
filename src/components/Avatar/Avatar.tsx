@@ -24,7 +24,7 @@ export default function Avatar({ name, size = 40, isSelf = false, photo, initial
       style={{ width: size, height: size }}
     >
       {photo ? (
-        <img
+        <img loading="lazy" decoding="async"
           src={photo}
           alt={name}
           className={s.photo}

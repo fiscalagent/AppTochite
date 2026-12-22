@@ -110,14 +110,20 @@ function parseRepeatState(state: unknown): RepeatState | undefined {
 
 export default function SharpeningForm() {
   const { id } = useParams()
+  return <SharpeningFormContent key={id} />
+}
+
+function SharpeningFormContent() {
+  const { id } = useParams()
   const [searchParams] = useSearchParams()
   const navigate = useNavigate()
   const location = useLocation()
   const { showToast, setRaisedMode } = useToast()
   const { t, locale } = useLocale()
   const { requestBackup } = useAutoBackup()
-  const { openCamera, openGallery } = useCamera()
+  const { openCamera, openGallery, processing, failed, isProcessing } = useCamera()
   const isEdit = Boolean(id)
+  const [loaded, setLoaded] = useState(!isEdit)
 
   const prefilledClientId = searchParams.get('clientId')
     ? Number(searchParams.get('clientId'))
@@ -457,7 +463,8 @@ export default function SharpeningForm() {
     if (!id) return
     let cancelled = false
     db.sharpenings.get(Number(id)).then(sh => {
-      if (cancelled || !sh) return
+      if (cancelled) return
+      if (!sh) { navigate('/', { replace: true }); return }
       if (sh.deletedAt) { navigate('/', { replace: true }); return }
       setClientId(sh.clientId)
       setKnifeBrand(sh.knifeBrand)
@@ -466,6 +473,7 @@ export default function SharpeningForm() {
       setCondition(sh.condition ?? [])
       setReceivedAt(localYmd(new Date(sh.receivedAt)))
       setPhotosBefore(sh.photosBefore ?? [])
+      setLoaded(true)
       setPrice(sh.price != null ? String(sh.price) : '')
     })
     return () => { cancelled = true }
@@ -482,7 +490,7 @@ export default function SharpeningForm() {
   }
 
   async function handleSave(opts: { voiceTriggered?: boolean } = {}) {
-    if (!clientId || !knifeBrand.trim() || saving) return
+    if (!clientId || !knifeBrand.trim() || saving || !loaded || processing || isProcessing()) return
     setSaving(true)
 
     const now = new Date()
@@ -594,6 +602,7 @@ export default function SharpeningForm() {
     }
   }
 
+  if (!loaded) return null
   const canProceed = Boolean(clientId && knifeBrand.trim())
 
   return (
@@ -728,13 +737,14 @@ export default function SharpeningForm() {
             <div className={s.photoThumbs}>
               {photosBefore.map((src, i) => (
                 <div key={i} className={s.photoThumb}>
-                  <img
+                  <img loading="lazy" decoding="async"
                     src={src}
                     alt=""
                     onClick={() => setLightbox({ photos: photosBefore, index: i })}
                   />
                   <button
                     className={s.photoRemove}
+                    disabled={saving}
                     onClick={() => setPhotosBefore(prev => prev.filter((_, j) => j !== i))}
                   >×</button>
                 </div>
@@ -743,21 +753,22 @@ export default function SharpeningForm() {
           )}
           <button
             className={s.photoAddBtn}
-            disabled={photosBefore.length >= PHOTO_LIMIT}
+            disabled={processing || saving || photosBefore.length >= PHOTO_LIMIT}
             onClick={() => setPickerOpen(true)}
           >
             <span className={s.photoAddIcon}><IconCamera /></span>
-            {photosBefore.length >= PHOTO_LIMIT ? t.sharpening.photoLimit : t.sharpening.addPhoto}
+            {processing ? t.components.photoProcessing : photosBefore.length >= PHOTO_LIMIT ? t.sharpening.photoLimit : t.sharpening.addPhoto}
           </button>
+          {failed && <p role="alert">{t.components.photoError}</p>}
         </div>
 
         <div className={s.actions}>
           {isEdit ? (
-            <button className={s.primaryBtn} onClick={() => handleSave()} disabled={saving}>
+            <button className={s.primaryBtn} onClick={() => handleSave()} disabled={saving || processing}>
               {saving ? t.sharpening.saving : t.common.save}
             </button>
           ) : (
-            <button className={s.primaryBtn} onClick={() => handleSave()} disabled={!canProceed || saving}>
+            <button className={s.primaryBtn} onClick={() => handleSave()} disabled={!canProceed || saving || processing}>
               {saving ? t.sharpening.saving : t.sharpening.accept}
             </button>
           )}
