@@ -1,3 +1,10 @@
+## [2.11.7](https://github.com/fiscalagent/AppTochite/compare/v2.11.6...v2.11.7) (2026-12-22)
+
+
+### perf
+
+* снизить нагрузку при добавлении и отправке фотографий ([](https://github.com/fiscalagent/AppTochite/commit/e2fe83e6ef47b1535100615087e1dbeece327cfd))
+
 ## [2.11.6](https://github.com/fiscalagent/AppTochite/compare/v2.11.5...v2.11.6) (2026-12-21)
 
 
