@@ -7,6 +7,8 @@ import { queryDirectoryPermission, requestDirectoryPermission, pickDirectory } f
 import { normSteel } from './steelMatch'
 import { uuid } from './uuid'
 import { track } from '../services/analytics'
+import { commitOPFSBackup, getCommittedOPFSFile, readCommittedOPFSFiles, withOPFSBackupLock, writeOPFSFile } from './opfsBackupFile'
+import { AUTO_BACKUP_STORES, createAutoBackupSnapshot } from './autoBackupSnapshot'
 
 function normalizeStoneFromBackup(raw: Stone): Stone {
   if (raw.gritSource != null) return raw
@@ -66,27 +68,43 @@ export function localDayStr(): string {
   return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`
 }
 
-// Лёгкая сигнатура содержимого: количество записей + максимальный updatedAt + сумма id
-// по каждой таблице. updatedAt бампится при любом create/update/delete/restore,
-// поэтому сигнатура ловит любые изменения, не сериализуя фото повторно. idSum ловит
-// замену записи (delete+add) при неизменных count и max updatedAt: набор id меняется.
-export function dataSignature(data: BackupFile['data']): string {
-  const sig = (arr: { id?: number; updatedAt?: Date }[]) => {
-    let max = 0
-    let idSum = 0
-    for (const r of arr) {
+// Совместимая сигнатура для существующих слотов. Не доказывает тождество
+// содержимого при совпадении id, количества и максимального updatedAt.
+function signaturePart() {
+  let count = 0, max = 0, idSum = 0
+  return {
+    add(r: { id?: number; updatedAt?: Date }) {
+      count++
       const ts = r.updatedAt ? new Date(r.updatedAt).getTime() : 0
       if (ts > max) max = ts
       idSum += r.id ?? 0
-    }
-    return `${arr.length}:${max}:${idSum}`
+    },
+    value: () => `${count}:${max}:${idSum}`,
   }
-  return [data.clients, data.sharpenings, data.stones, data.steels, data.knives]
-    .map(sig)
-    .join('|')
 }
 
-const OPFS_FILENAME = 'apptochite-auto.json'
+export function dataSignature(data: BackupFile['data']): string {
+  return [data.clients, data.sharpenings, data.stones, data.steels, data.knives]
+    .map(rows => {
+      const part = signaturePart()
+      rows.forEach(part.add)
+      return part.value()
+    }).join('|')
+}
+
+// Внутри транзакции ждём только Dexie и сериализуем по одной записи.
+async function scanAutoBackup(db: AppTochiteDB, encode: boolean) {
+  return db.transaction('r', AUTO_BACKUP_STORES.map(name => db[name]), async () => {
+    const snapshot = createAutoBackupSnapshot(encode, true)
+    for (const name of AUTO_BACKUP_STORES) {
+      snapshot.start(name)
+      await db[name].each(snapshot.row)
+      if (snapshot.end() && name === 'clients') throw new Error('OPFS backup aborted: DB appears empty')
+    }
+    return snapshot.finish()
+  })
+}
+
 const OPFS_LAST_SIG_KEY = 'autoBackupOpfsLastSig' // сигнатура данных последней записи в OPFS
 const OPFS_LAST_SIZE_KEY = 'autoBackupOpfsLastSize'
 const OPFS_LAST_MODIFIED_KEY = 'autoBackupOpfsLastModified'
@@ -126,61 +144,24 @@ async function rotateDailyIfNeeded(
   const lastAutoDate = lastAutoEntry ? (lastAutoEntry.value as string) : null
   if (lastAutoDate == null || lastAutoDate >= today) return
 
-  let autoContent: string | null = null
-  try {
-    const autoHandle = await root.getFileHandle(OPFS_FILENAME)
-    const file = await autoHandle.getFile()
-    if (file.size > 0) autoContent = await file.text()
-  } catch {
-    return
-  }
+  const autoContent = await getCommittedOPFSFile(root)
   if (!autoContent) return
 
   const newName = dailyFilename(lastAutoDate)
-  const newHandle = await root.getFileHandle(newName, { create: true })
-  const writable = await newHandle.createWritable()
-  await writable.write(autoContent)
-  await writable.close()
-
   const currentName = await getDailyFilename(database)
+  if (currentName === newName) return
+  await writeOPFSFile(root, newName, autoContent)
+  await setDailyFilename(database, newName)
   if (currentName && currentName !== newName) {
     try { await root.removeEntry(currentName) } catch { /* already gone */ }
-  }
-  await setDailyFilename(database, newName)
-}
-
-// Раньше здесь был file.text() + JSON.parse всего файла заново — та же по
-// стоимости работа, что и сама запись (JSON.stringify), просто чтобы
-// убедиться, что запись не оборвалась. Реалистичный сбой — обрыв/усечение
-// записи (не хватило места, процесс убит на середине), а не побитовая порча
-// при неизменной длине, поэтому дешёвого сравнения байтового размера
-// достаточно: writable.write(json) кодирует ту же UTF-8 строку, что мы уже
-// отдаём сюда, и итоговый размер файла должен совпасть с её размером в байтах.
-async function verifyAutoBackup(
-  root: FileSystemDirectoryHandle,
-  expectedJson: string,
-): Promise<{ size: number; lastModified: number } | null> {
-  try {
-    const handle = await root.getFileHandle(OPFS_FILENAME)
-    const file = await handle.getFile()
-    if (file.size !== new Blob([expectedJson]).size) return null
-    return { size: file.size, lastModified: file.lastModified }
-  } catch {
-    return null
   }
 }
 
 async function getAutoBackupFileStamp(
   root: FileSystemDirectoryHandle,
 ): Promise<{ size: number; lastModified: number } | null> {
-  try {
-    const handle = await root.getFileHandle(OPFS_FILENAME)
-    const file = await handle.getFile()
-    if (file.size === 0) return null
-    return { size: file.size, lastModified: file.lastModified }
-  } catch {
-    return null
-  }
+  const file = await getCommittedOPFSFile(root)
+  return file && { size: file.size, lastModified: file.lastModified }
 }
 
 // ─── Folder backup (File System Access API) ──────────────────────────────────
@@ -520,13 +501,8 @@ function errDetail(e: unknown): string {
   return String(err?.message ?? e ?? 'unknown').slice(0, 200)
 }
 
-// OPFS (Origin Private File System) — фича самого WebView, а не наша реализация.
-// В PWA (Chrome/десктоп) она давно и стабильно доступна, но в Android WebView
-// APK-сборки поддержка зависит от версии системного WebView на конкретном
-// устройстве — и мы никогда это не проверяли: сбой (в т.ч. сам метод
-// navigator.storage.getDirectory отсутствует) молча глотался в AutoBackupContext.
-// Телеметрия здесь — единственный способ узнать, реально ли этот уровень
-// защиты работает у APK-пользователей.
+// Доступность OPFS в APK зависит от WebView устройства. Контекст автобэкапа
+// продолжает работу с другими местами хранения даже при ошибке OPFS.
 export async function performOPFSBackup(database: AppTochiteDB): Promise<void> {
   if (!navigator.storage?.getDirectory) {
     track('opfs_unsupported').catch(() => {})
@@ -534,96 +510,52 @@ export async function performOPFSBackup(database: AppTochiteDB): Promise<void> {
   }
 
   try {
-    const root = await navigator.storage.getDirectory()
-
-    await rotateDailyIfNeeded(root, database)
-
-    const backup = await exportBackup(database)
-
-    if (!isValidBackup(backup) || backup.data.clients.length === 0) {
-      // Пустая база (например, новый пользователь до первой заточки) — не сбой
-      // OPFS, поэтому не шлём как ошибку.
-      throw new Error('OPFS backup aborted: DB appears empty')
-    }
-
-    // В отличие от папки/облака, раньше здесь не было проверки на изменения —
-    // JSON.stringify + запись файла гонялись на каждом debounce-окне (~2 мин)
-    // даже когда данные не менялись. При большой базе (много фото) это заметно
-    // грузило главный поток без всякой пользы. LAST_AUTO_DATE_KEY и lastBackupAt
-    // всё равно обновляются ниже безусловно — rotateDailyIfNeeded зависит от даты
-    // «последнего прогона», а не от факта записи файла.
-    const signature = dataSignature(backup.data)
-    const sigEntry = await database.settings.get(OPFS_LAST_SIG_KEY)
-    let existingFileIsValid = false
-    if (signature === sigEntry?.value) {
-      const [sizeEntry, modifiedEntry] = await Promise.all([
-        database.settings.get(OPFS_LAST_SIZE_KEY),
-        database.settings.get(OPFS_LAST_MODIFIED_KEY),
-      ])
-      const expectedSize = sizeEntry?.value
-      const expectedModified = modifiedEntry?.value
-
-      if (typeof expectedSize === 'number' && typeof expectedModified === 'number') {
-        const stamp = await getAutoBackupFileStamp(root)
-        existingFileIsValid =
-          stamp?.size === expectedSize && stamp.lastModified === expectedModified
-      } else {
-        // Однократная совместимость с бэкапами, созданными до сохранения stamp.
-        // После чтения stamp запоминается, чтобы следующие проверки не разбирали
-        // весь JSON (включая фотографии) на каждом запуске авто-бэкапа.
-        const existingBackup = await readOPFSBackup()
-        if (existingBackup) {
-          try {
-            existingFileIsValid = dataSignature(existingBackup.data) === signature
-          } catch {
-            // Повреждённая внутренняя структура не должна блокировать пересоздание.
-          }
-        }
-        if (existingFileIsValid) {
-          const stamp = await getAutoBackupFileStamp(root)
-          if (stamp) {
-            await database.settings.bulkPut([
-              { key: OPFS_LAST_SIZE_KEY, value: stamp.size },
-              { key: OPFS_LAST_MODIFIED_KEY, value: stamp.lastModified },
-            ])
-          } else {
-            existingFileIsValid = false
-          }
-        }
-      }
-    }
-
-    // Сохранённая сигнатура в IndexedDB не доказывает, что файл OPFS всё ещё
-    // существует и содержит этот бэкап: файл мог быть удалён или повреждён.
-    if (!existingFileIsValid) {
-      const json = JSON.stringify(backup)
-      const fileHandle = await root.getFileHandle(OPFS_FILENAME, { create: true })
-      const writable = await fileHandle.createWritable()
-      await writable.write(json)
-      await writable.close()
-
-      const stamp = await verifyAutoBackup(root, json)
-      if (!stamp) {
-        try { await root.removeEntry(OPFS_FILENAME) } catch { /* ignore */ }
-        throw new Error('OPFS backup integrity check failed')
-      }
-
-      await database.settings.bulkPut([
-        { key: OPFS_LAST_SIG_KEY, value: signature },
-        { key: OPFS_LAST_SIZE_KEY, value: stamp.size },
-        { key: OPFS_LAST_MODIFIED_KEY, value: stamp.lastModified },
-      ])
-    }
-
-    await database.settings.put({ key: LAST_AUTO_DATE_KEY, value: ymd(new Date()) })
-    await updateLastBackupAt(database)
-    writeSentinel(database).catch(() => {})
+    await withOPFSBackupLock(() => saveOPFSBackup(database))
   } catch (e) {
     if (!(e instanceof Error) || !e.message.includes('DB appears empty')) {
       track('opfs_backup_error', { detail: errDetail(e) }).catch(() => {})
     }
     throw e
   }
+}
+
+async function saveOPFSBackup(database: AppTochiteDB): Promise<void> {
+  const root = await navigator.storage.getDirectory()
+
+  await rotateDailyIfNeeded(root, database)
+
+  const sigEntry = await database.settings.get(OPFS_LAST_SIG_KEY)
+  const signature = typeof sigEntry?.value === 'string' && sigEntry.value.startsWith('content-v1:')
+    ? (await scanAutoBackup(database, false)).signature
+    : null
+  let existingFileIsValid = false
+  if (signature !== null && signature === sigEntry?.value) {
+    const [sizeEntry, modifiedEntry] = await Promise.all([
+      database.settings.get(OPFS_LAST_SIZE_KEY),
+      database.settings.get(OPFS_LAST_MODIFIED_KEY),
+    ])
+    const stamp = await getAutoBackupFileStamp(root)
+    existingFileIsValid = stamp !== null &&
+      stamp.size === sizeEntry?.value && stamp.lastModified === modifiedEntry?.value
+  }
+
+  // Сохранённая сигнатура в IndexedDB не доказывает, что файл OPFS всё ещё
+  // существует и содержит этот бэкап: файл мог быть удалён или повреждён.
+  if (!existingFileIsValid) {
+    const snapshot = await scanAutoBackup(database, true)
+    if (!snapshot.file) throw new Error('Missing OPFS snapshot')
+    const stamp = await commitOPFSBackup(root, snapshot.file)
+
+    await database.settings.bulkPut([
+      { key: OPFS_LAST_SIG_KEY, value: snapshot.signature },
+      { key: OPFS_LAST_SIZE_KEY, value: stamp.size },
+      { key: OPFS_LAST_MODIFIED_KEY, value: stamp.lastModified },
+    ])
+  }
+
+  await database.settings.put({ key: LAST_AUTO_DATE_KEY, value: ymd(new Date()) })
+  await updateLastBackupAt(database)
+  writeSentinel(database).catch(() => {})
 }
 
 export interface OPFSBackupMeta {
@@ -634,9 +566,8 @@ export interface OPFSBackupMeta {
 export async function getOPFSBackupMeta(): Promise<OPFSBackupMeta | null> {
   try {
     const root = await navigator.storage.getDirectory()
-    const fileHandle = await root.getFileHandle(OPFS_FILENAME)
-    const file = await fileHandle.getFile()
-    if (file.size === 0) return null
+    const file = await getCommittedOPFSFile(root)
+    if (!file) return null
     return { date: new Date(file.lastModified), size: file.size }
   } catch {
     return null
@@ -646,11 +577,15 @@ export async function getOPFSBackupMeta(): Promise<OPFSBackupMeta | null> {
 export async function readOPFSBackup(): Promise<BackupFile | null> {
   try {
     const root = await navigator.storage.getDirectory()
-    const fileHandle = await root.getFileHandle(OPFS_FILENAME)
-    const file = await fileHandle.getFile()
-    if (file.size === 0) return null
-    const parsed = JSON.parse(await file.text(), reviveDates)
-    return isValidBackup(parsed) ? parsed : null
+    for await (const file of readCommittedOPFSFiles(root)) {
+      try {
+        const parsed = JSON.parse(await file.text(), reviveDates)
+        if (isValidBackup(parsed)) return parsed
+      } catch {
+        // Если чтение или разбор текущего снимка не удались, пробуем предыдущий.
+      }
+    }
+    return null
   } catch {
     return null
   }

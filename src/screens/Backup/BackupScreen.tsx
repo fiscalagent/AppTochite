@@ -69,6 +69,7 @@ import { shareFilesNative } from '../../utils/nativeShare'
 // `if (IS_CAPACITOR)` (см. ниже), иначе нативный SAF-плагин утечёт в PWA-бандл.
 import type { NativeFolderMeta, SkipReason } from '../../utils/nativeFolderBackup'
 import { useAutoBackup } from '../../contexts/AutoBackupContext'
+import { markLaunch } from '../../utils/launchGuard'
 import { useLocale, fmtDate, fmtDateTimeLong, type Dict } from '../../i18n'
 import { FEATURES } from '../../config/features'
 
@@ -618,13 +619,17 @@ export default function BackupScreen() {
     setConfirmReplace(false)
     setWritten(0)
     setRestoring(true)
+    if (IS_CAPACITOR) markLaunch('restore')
     try {
       await createPreRestoreSnapshot(db)
       await restoreBackup(db, backup, setWritten)
+      setPreview(null)
+      if (IS_CAPACITOR) markLaunch('restored')
       track('backup_restore', { mode: 'replace' }).catch(() => {})
       showToast(t.backup.restored)
       navigate('/')
     } catch (error) {
+      if (IS_CAPACITOR) markLaunch('restore-error')
       showToast(importError(error, t.backup.restoreError))
       setRestoring(false)
     }

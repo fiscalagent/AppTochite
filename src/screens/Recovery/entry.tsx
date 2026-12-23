@@ -1,6 +1,7 @@
 import { useRef, useState, type ChangeEvent } from 'react'
 import { db } from '../../db/instance'
 import { VERSION_LABEL } from '../../version'
+import { launchTrace } from '../../utils/launchGuard'
 import { dicts, ru } from '../../i18n/dict'
 import { applyHtmlLang, readStoredLocale } from '../../i18n/locale'
 import { restoreBackup, type BackupFile } from '../../utils/backup'
@@ -58,6 +59,7 @@ export function Recovery({ interrupted, onNormal }: { interrupted: boolean; onNo
 
   return <main className={s.page}>
     <small>AppTochite · {VERSION_LABEL}</small>
+    {launchTrace() && <details><summary>{r.diagnostics}</summary><code>{launchTrace()}</code></details>}
     <h1>{r.title}</h1>
     {error && <p role="alert" className={s.warning}>{error}</p>}
     {phase === 'done' ? <p role="status">{r.done}</p> :

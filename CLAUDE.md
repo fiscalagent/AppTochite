@@ -46,7 +46,7 @@ src/
     fontScale.ts         # Масштаб интерфейса (device-specific, localStorage, вне бэкапа) — CSS zoom на <body>
 
   contexts/
-    AutoBackupContext.tsx # Единая точка автобэкапа: дебаунс + requestBackup(), веером пишет во все включённые слоты (OPFS, папка, облако)
+    AutoBackupContext.tsx # Автобэкап при запуске и сохранении. Запрос во время OPFS ставится на повтор. Папка и облако обрабатывают повторные запросы независимо.
 
   plugins/
     safFolder.ts          # Обёртка нативного Capacitor-плагина SafFolder (Android SAF) — папочный автобэкап в APK; регистрируется только в cap-ветке
@@ -119,7 +119,7 @@ src/
     gritTable.ts          # Таблица соответствий гритности FEPA/JIS/ГОСТ/микроны, конвертеры from*()
 
   utils/
-    backup.ts             # Экспорт/импорт JSON, mergeBackup, buildCSV, OPFS/папочный автобэкап, sentinel, steelNatKey/knifeNatKey
+    backup.ts             # Экспорт/импорт JSON, mergeBackup, CSV, OPFS/папочный автобэкап. OPFS обходит записи курсором, собирает JSON v2 частями Blob в одной транзакции чтения.
     backup.test.ts        # Тесты backup-утилит (Vitest)
     cloudAuthNative.ts    # Нативный Яндекс-OAuth для APK через @capacitor/inappbrowser (перехват redirect во встроенном WebView)
     cloudBackup.ts        # Облачный бэкап через Яндекс.Диск REST API: токен, дневной гейт, сигнатура данных, снимки по устройствам; cloudBackup.test.ts

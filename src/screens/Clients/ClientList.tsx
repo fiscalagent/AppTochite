@@ -1,5 +1,6 @@
 import { clientCounts } from '../../db/sharpeningReads'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
+import { markLaunch } from '../../utils/launchGuard'
 import { Link } from 'react-router-dom'
 import { useLiveQuery } from 'dexie-react-hooks'
 import { db } from '../../db/instance'
@@ -121,6 +122,11 @@ export default function ClientList() {
       return { client, count: c.count, acceptedCount: c.accepted, doneCount: c.done }
     })
   }, [])
+
+  const loaded = rows !== undefined
+  useEffect(() => {
+    if (loaded && import.meta.env.MODE === 'capacitor') markLaunch('clients')
+  }, [loaded])
 
   const trimmed = query.trim()
   const visible = trimmed

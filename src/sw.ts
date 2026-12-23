@@ -2,6 +2,8 @@
 
 import { precacheAndRoute, cleanupOutdatedCaches, createHandlerBoundToURL } from 'workbox-precaching'
 import { registerRoute, NavigationRoute } from 'workbox-routing'
+import { commitOPFSBackup, withOPFSBackupLock } from './utils/opfsBackupFile'
+import { readAutoBackupFromIDB } from './utils/autoBackupSnapshot'
 
 // Расширяем тип ServiceWorkerGlobalScope для __WB_MANIFEST.
 declare const self: ServiceWorkerGlobalScope & {
@@ -31,7 +33,6 @@ interface PeriodicSyncEvent extends ExtendableEvent {
   tag: string
 }
 
-const OPFS_FILENAME = 'apptochite-auto.json'
 const DB_NAME = 'AppTochiteDB'
 
 self.addEventListener('periodicsync', (event: Event) => {
@@ -49,25 +50,15 @@ async function handlePeriodicSync(): Promise<void> {
     allClients.forEach((c: Client) => c.postMessage({ type: 'periodic-backup' }))
     return
   }
-  await performOPFSBackupFromSW()
+  await withOPFSBackupLock(performOPFSBackupFromSW)
 }
 
 function openIDB(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME)
+    req.onupgradeneeded = () => req.transaction?.abort()
     req.onsuccess = () => resolve(req.result)
     req.onerror = () => reject(req.error)
-  })
-}
-
-function getAllFromStore(idb: IDBDatabase, store: string): Promise<unknown[]> {
-  return new Promise((resolve, reject) => {
-    try {
-      const tx = idb.transaction(store, 'readonly')
-      const req = tx.objectStore(store).getAll()
-      req.onsuccess = () => resolve(req.result)
-      req.onerror = () => reject(req.error)
-    } catch (e) { reject(e) }
   })
 }
 
@@ -75,29 +66,10 @@ async function performOPFSBackupFromSW(): Promise<void> {
   let idb: IDBDatabase | undefined
   try {
     idb = await openIDB()
-    const [clients, sharpenings, stones, steels, knives, meta] = await Promise.all([
-      getAllFromStore(idb, 'clients'),
-      getAllFromStore(idb, 'sharpenings'),
-      getAllFromStore(idb, 'stones'),
-      getAllFromStore(idb, 'steels'),
-      getAllFromStore(idb, 'knives'),
-      getAllFromStore(idb, 'meta'),
-    ])
-
-    const activeClients = (clients as Array<{ deletedAt?: unknown }>).filter(c => !c.deletedAt)
-    if (activeClients.length === 0) return
-
-    const json = JSON.stringify({
-      version: 2,
-      exportedAt: new Date().toISOString(),
-      data: { clients, sharpenings, stones, steels, knives, meta },
-    })
-
+    const file = await readAutoBackupFromIDB(idb)
+    if (!file) return
     const root = await navigator.storage.getDirectory()
-    const fh = await root.getFileHandle(OPFS_FILENAME, { create: true })
-    const w = await fh.createWritable()
-    await w.write(json)
-    await w.close()
+    await commitOPFSBackup(root, file)
   } catch { /* silent */ } finally {
     idb?.close()
   }

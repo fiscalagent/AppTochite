@@ -488,6 +488,7 @@ export const en = {
   },
 
   recovery: {
+    diagnostics: 'Recent app activity',
     title: 'Recovery startup',
     interrupted: 'Three starts in a row did not finish. You can try normal mode again or restore a backup.',
     intro: 'Automatic backups and history have not started. Select a smaller JSON backup or open the app normally.',
