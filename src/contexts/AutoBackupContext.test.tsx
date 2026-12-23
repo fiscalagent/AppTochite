@@ -7,8 +7,10 @@ const mocks = vi.hoisted(() => ({
   opfs: vi.fn<() => Promise<void>>(),
   folder: vi.fn<() => Promise<void>>(),
   cloud: vi.fn<() => Promise<void>>(),
+  migrate: vi.fn<() => Promise<void>>(),
 }))
-vi.mock('../db/instance', () => ({ db: {} }))
+vi.mock('../db/instance', () => ({ db: { tables: [] } }))
+vi.mock('../db/migrateSharpeningPhotos', () => ({ resumeSharpeningPhotoMigration: mocks.migrate }))
 vi.mock('../utils/backup', () => ({ performOPFSBackup: mocks.opfs, performFolderBackup: mocks.folder }))
 vi.mock('../utils/cloudBackup', () => ({ performCloudBackup: mocks.cloud }))
 
@@ -67,6 +69,12 @@ it('coalesces edits during OPFS and does not overlap writes to a slow destinatio
 it('keeps the other destinations available if OPFS fails', async () => {
   mocks.opfs.mockRejectedValueOnce(new Error('no storage'))
   await advance(300)
+  expect(mocks.migrate).not.toHaveBeenCalled()
   expect(mocks.folder).toHaveBeenCalledOnce()
   expect(mocks.cloud).toHaveBeenCalledOnce()
+
+  await act(async () => node.querySelector('button')!.click())
+  await advance(50)
+  expect(mocks.opfs).toHaveBeenCalledTimes(2)
+  expect(mocks.migrate).toHaveBeenCalledOnce()
 })

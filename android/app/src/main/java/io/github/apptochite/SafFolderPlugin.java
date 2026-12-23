@@ -8,6 +8,9 @@ import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Environment;
 import android.provider.DocumentsContract;
+import android.util.JsonReader;
+import android.util.JsonToken;
+import android.util.MalformedJsonException;
 
 import androidx.activity.result.ActivityResult;
 import androidx.documentfile.provider.DocumentFile;
@@ -19,8 +22,13 @@ import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
-import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -129,55 +137,104 @@ public class SafFolderPlugin extends Plugin {
 
     // ── Запись / чтение / метаданные ──────────────────────────────────────────
 
-    @PluginMethod
-    public void writeFile(PluginCall call) {
-        String treeUri = call.getString("treeUri");
-        String name = call.getString("name");
-        String data = call.getString("data");
-        if (treeUri == null || name == null || data == null) {
-            call.reject("treeUri, name and data are required");
-            return;
+    private static final String BACKUP = "apptochite-auto.json";
+    private static final String PREVIOUS_BACKUP = "apptochite-auto-prev.json";
+
+    private File backupCacheFile(String name) throws IOException {
+        if (name == null || !name.matches("saf-backup-[a-z0-9-]{8,64}\\.json")) {
+            throw new IOException("Invalid backup cache filename");
         }
-        DocumentFile dir = openDir(treeUri);
+        return new File(getContext().getCacheDir(), name);
+    }
+
+    private InputStream openInput(DocumentFile file) throws IOException {
+        InputStream input = getContext().getContentResolver().openInputStream(file.getUri());
+        if (input == null) throw new IOException("Could not open input stream");
+        return input;
+    }
+
+    private static void copy(InputStream input, OutputStream output) throws IOException {
+        byte[] chunk = new byte[64 * 1024];
+        int read;
+        while ((read = input.read(chunk)) != -1) output.write(chunk, 0, read);
+    }
+
+    private boolean isCompleteBackup(DocumentFile file) throws IOException {
+        try (JsonReader reader = new JsonReader(new InputStreamReader(openInput(file), StandardCharsets.UTF_8))) {
+            boolean hasVersion = false;
+            boolean hasExportedAt = false;
+            boolean hasData = false;
+            reader.beginObject();
+            while (reader.hasNext()) {
+                switch (reader.nextName()) {
+                    case "version":
+                        int version = reader.nextInt();
+                        hasVersion = version == 1 || version == 2;
+                        break;
+                    case "exportedAt":
+                        hasExportedAt = reader.peek() == JsonToken.STRING;
+                        reader.skipValue();
+                        break;
+                    case "data":
+                        hasData = reader.peek() == JsonToken.BEGIN_OBJECT;
+                        reader.skipValue();
+                        break;
+                    default:
+                        reader.skipValue();
+                }
+            }
+            reader.endObject();
+            return hasVersion && hasExportedAt && hasData && reader.peek() == JsonToken.END_DOCUMENT;
+        } catch (EOFException | MalformedJsonException | IllegalStateException | NumberFormatException e) {
+            return false;
+        }
+    }
+
+    private void writeBackup(DocumentFile dir, String name, InputStream input) throws IOException {
+        DocumentFile file = dir.findFile(name);
+        if (file == null) file = dir.createFile(MIME_JSON, name);
+        if (file == null || !name.equals(file.getName())) throw new IOException("Could not create " + name);
+        try (OutputStream output = getContext().getContentResolver().openOutputStream(file.getUri(), "wt")) {
+            if (output == null) throw new IOException("Could not open output stream");
+            copy(input, output);
+        }
+        mediaScan(file.getUri());
+    }
+
+    @PluginMethod
+    public synchronized void publishBackup(PluginCall call) {
+        String treeUri = call.getString("treeUri");
+        DocumentFile dir = treeUri == null ? null : openDir(treeUri);
         if (dir == null || !dir.canWrite()) {
             call.reject("no-permission", "NO_PERMISSION");
             return;
         }
         try {
-            DocumentFile file = dir.findFile(name);
-            if (file == null) {
-                file = dir.createFile(MIME_JSON, name);
-            }
-            if (file == null) {
-                call.reject("Could not create file");
-                return;
-            }
-            // "wt" — усечь и перезаписать, иначе остался бы хвост старого файла.
-            try (OutputStream os = getContext().getContentResolver().openOutputStream(file.getUri(), "wt")) {
-                if (os == null) {
-                    call.reject("Could not open output stream");
-                    return;
+            File source = backupCacheFile(call.getString("cacheName"));
+            if (!source.isFile() || source.length() == 0) throw new IOException("Empty backup cache file");
+            DocumentFile current = dir.findFile(BACKUP);
+            // Сбой записи предыдущей копии оставляет текущий файл в покое.
+            // Усечённый текущий файл после прерывания не заменяет исправный предыдущий.
+            if (current != null && isCompleteBackup(current)) {
+                try (InputStream input = openInput(current)) {
+                    writeBackup(dir, PREVIOUS_BACKUP, input);
                 }
-                os.write(data.getBytes(StandardCharsets.UTF_8));
             }
-            // Файл создан через SAF — MediaStore о нём не знает, и часть файловых
-            // менеджеров (Samsung MyFiles и т.п.) не показывают его до следующей
-            // перезаписи. Принудительно индексируем, чтобы файл был виден сразу.
-            mediaScan(file.getUri());
-            JSObject ret = new JSObject();
-            ret.put("uri", file.getUri().toString());
-            call.resolve(ret);
+            try (InputStream input = new FileInputStream(source)) {
+                writeBackup(dir, BACKUP, input);
+            }
+            call.resolve();
         } catch (Exception e) {
             call.reject("write-failed: " + e.getMessage());
         }
     }
 
     @PluginMethod
-    public void readFile(PluginCall call) {
+    public synchronized void stageBackupForRead(PluginCall call) {
         String treeUri = call.getString("treeUri");
         String name = call.getString("name");
-        if (treeUri == null || name == null) {
-            call.reject("treeUri and name are required");
+        if (treeUri == null || (!BACKUP.equals(name) && !PREVIOUS_BACKUP.equals(name))) {
+            call.reject("treeUri and a backup filename are required");
             return;
         }
         DocumentFile dir = openDir(treeUri);
@@ -190,19 +247,13 @@ public class SafFolderPlugin extends Plugin {
             call.reject("not-found", "NOT_FOUND");
             return;
         }
-        try (InputStream is = getContext().getContentResolver().openInputStream(file.getUri())) {
-            if (is == null) {
-                call.reject("Could not open input stream");
-                return;
-            }
-            ByteArrayOutputStream buffer = new ByteArrayOutputStream();
-            byte[] chunk = new byte[8192];
-            int read;
-            while ((read = is.read(chunk)) != -1) {
-                buffer.write(chunk, 0, read);
+        try {
+            File cache = backupCacheFile(call.getString("cacheName"));
+            try (InputStream input = openInput(file); OutputStream output = new FileOutputStream(cache)) {
+                copy(input, output);
             }
             JSObject ret = new JSObject();
-            ret.put("data", buffer.toString("UTF-8"));
+            ret.put("uri", Uri.fromFile(cache).toString());
             call.resolve(ret);
         } catch (Exception e) {
             call.reject("read-failed: " + e.getMessage());

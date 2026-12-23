@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import { Link, useNavigate, useParams, useLocation, useBlocker } from 'react-router-dom'
 import { useLiveQuery } from 'dexie-react-hooks'
 import { db, type Sharpening, type SharpeningStone, type Stone, type GritSource, MK_VALUES, stoneDisplayName, compareStonesForSort } from '../../db/instance'
+import { getSharpeningWithPhotos, modifySharpeningWithPhotos } from '../../db/sharpeningPhotos'
 import { trackSharpening, track } from '../../services/analytics'
 import { getCanInstall } from '../../utils/installPrompt'
 import { isIosInstallable } from '../../utils/platform'
@@ -115,7 +116,7 @@ function formatDate(date: Date | string, locale: Locale) {
 export default function SharpeningDetail() {
   const { id } = useParams()
   const { t } = useLocale()
-  const sh = useLiveQuery(async () => (await db.sharpenings.get(Number(id))) ?? null, [id])
+  const sh = useLiveQuery(async () => (await getSharpeningWithPhotos(db, Number(id))) ?? null, [id])
   if (sh && sh.id !== Number(id)) return null
   if (sh === undefined) return null
   if (sh === null || sh.deletedAt) return (
@@ -555,7 +556,7 @@ function SharpeningDetailContent({ sh }: { sh: Sharpening }) {
     if (saving || processing || isProcessing()) return
     setSaving(true)
     try {
-      await db.sharpenings.update(sharpeningId, {
+      await modifySharpeningWithPhotos(db, sharpeningId, {
         angle: angle ? Number(angle) : undefined,
         microbevelAngle: microbevel && microbevelAngle ? Number(microbevelAngle) : undefined,
         stones: selectedStones.length ? selectedStones : undefined,
@@ -586,7 +587,7 @@ function SharpeningDetailContent({ sh }: { sh: Sharpening }) {
         doneAt,
         updatedAt: doneAt,
       }
-      await db.sharpenings.update(sharpeningId, updatedFields)
+      await modifySharpeningWithPhotos(db, sharpeningId, updatedFields)
       if (sh) trackSharpening({ ...sh, ...updatedFields }).catch(() => {})
       // Дублируем ключевое событие в events (в raw остаётся детальная запись).
       track('sharpening_done', {
@@ -612,28 +613,24 @@ function SharpeningDetailContent({ sh }: { sh: Sharpening }) {
     }
   }
 
-  // where(':id').equals(...).modify() вместо update(sharpeningId, {...}) —
-  // модификатор читает и пишет запись в одной транзакции. update() с массивом,
-  // посчитанным от render-time `sh`, терял одно из двух удалений при быстром
-  // тапе на два разных фото подряд (второй вызов стартовал раньше, чем React
-  // успевал перерендерить `sh` после первого db-обновления).
+  // Читаем текущие фото и сохраняем результат в одной транзакции, чтобы два
+  // быстрых удаления не могли перезаписать друг друга.
   async function handleRemovePhotoBefore(index: number) {
-    await db.sharpenings.where(':id').equals(sharpeningId).modify(s => {
+    await modifySharpeningWithPhotos(db, sharpeningId, s => {
       // При двух быстрых нажатиях индекс второго кадра мог сдвинуться.
       const current = s.photosBefore ?? []
       const target = sh.photosBefore?.[index]
-      if (!target || s.deletedAt || s.guid !== sh.guid) return false
+      if (!target || s.deletedAt || s.guid !== sh.guid) return
       // Нельзя угадывать экземпляр одинакового фото по изменившемуся индексу.
       if (current.length !== sh.photosBefore?.length &&
-          sh.photosBefore?.indexOf(target) !== sh.photosBefore?.lastIndexOf(target)) return false
+          sh.photosBefore?.indexOf(target) !== sh.photosBefore?.lastIndexOf(target)) return
       let position = index
       if (current[index] !== target) {
         position = current.indexOf(target)
-        if (position < 0 || current.lastIndexOf(target) !== position) return false
+        if (position < 0 || current.lastIndexOf(target) !== position) return
       }
       const updated = current.filter((_, i) => i !== position)
-      s.photosBefore = updated.length ? updated : undefined
-      s.updatedAt = new Date()
+      return { photosBefore: updated.length ? updated : undefined, updatedAt: new Date() }
     })
   }
 

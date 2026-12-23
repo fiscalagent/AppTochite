@@ -7,6 +7,7 @@ import StatusPill from '../../components/StatusPill/StatusPill'
 import { useLocale, fmtMoney, fmtDateShort, fmtDateMonthYear, type Locale } from '../../i18n'
 import s from './HistoryFeed.module.css'
 import AppLogo from '../../components/AppLogo/AppLogo'
+import SharpeningThumbnail from '../../components/SharpeningThumbnail/SharpeningThumbnail'
 
 type Filter = 'all' | SharpeningStatus
 
@@ -43,6 +44,9 @@ function HistoryPage({ items, names, debouncedQuery }: {
         )}
       </div>
       {sh.thumb && <img src={sh.thumb} className={s.thumb} alt="" loading="lazy" decoding="async" />}
+      {!sh.thumb && sh.thumbGroup && sh.id !== undefined && (
+        <SharpeningThumbnail id={sh.id} group={sh.thumbGroup} className={s.thumb} />
+      )}
       <div className={s.right}>
         {sh.price != null && (
           <span className={s.price}>{fmtMoney(locale, sh.price)}</span>

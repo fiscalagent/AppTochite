@@ -6,6 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ToastProvider } from './components/Toast/ToastContext'
 import BottomNav from './components/BottomNav/BottomNav'
 import { db } from './db/instance'
+import { getSharpeningWithPhotos } from './db/sharpeningPhotos'
+import { exportBackup } from './utils/backup'
 import { LocaleProvider } from './i18n'
 import { ru } from './i18n/dict/ru'
 import BackupScreen from './screens/Backup/BackupScreen'
@@ -122,7 +124,7 @@ describe('backup screen', () => {
     await db.clients.add({ name: 'Original', isSelf: false, createdAt: new Date() })
     await renderAt('/backup')
     await importText(JSON.stringify(legacyBackup))
-    vi.spyOn(db.sharpenings, 'bulkPut').mockRejectedValueOnce(new DOMException('Full', 'QuotaExceededError'))
+    vi.spyOn(db.sharpenings, 'put').mockRejectedValueOnce(new DOMException('Full', 'QuotaExceededError'))
     await click(button(ru.backup.replaceAll))
     await click(button(ru.backup.replaceAll, replaceDialog()))
     await waitFor(() => expect(document.body.textContent).toContain(ru.backup.noSpace))
@@ -146,18 +148,48 @@ describe('backup screen', () => {
     expect(await db.sharpenings.get(17)).toMatchObject({ clientId: 42, receivedAt: new Date(date) })
   })
 
+  it('allows the same backup to be merged again after closing the results', async () => {
+    await renderAt('/backup')
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await importText(JSON.stringify(legacyBackup))
+      const merge = button(ru.backup.merge)
+      expect(merge.disabled).toBe(false)
+      await click(merge)
+      await waitFor(() => expect(host.textContent).toContain(ru.backup.mergeDone))
+      await click(button(ru.backup.close))
+    }
+
+    expect(await db.clients.count()).toBe(1)
+    expect(await db.sharpenings.toArray()).toMatchObject([{ id: 17, clientId: 42 }])
+    expect(await db.sharpenings.count()).toBe(1)
+  })
+
   it.each(['file', 'browser'] as const)('requires consent to omit an unlinked sharpening from a %s backup', async source => {
     await db.clients.add({ id: 99, name: 'Original', isSelf: false, createdAt: new Date() })
     const unlinked = { id: 18, clientId: 99, knifeBrand: 'Unlinked knife', receivedAt: date, status: 'accepted' }
     const backup = { ...legacyBackup, data: { ...legacyBackup.data, sharpenings: [...legacyBackup.data.sharpenings, unlinked] } }
     const json = JSON.stringify(backup)
     if (source === 'browser') {
+      const lastModified = Date.parse(date)
+      const size = new TextEncoder().encode(json).length
+      const stamp = JSON.stringify({ size, lastModified, generation: 1 })
       vi.stubGlobal('navigator', {
         ...navigator,
         storage: { getDirectory: async () => ({
-          getFileHandle: async (name: string) => {
-            if (name !== 'apptochite-auto.json') throw new DOMException('Missing', 'NotFoundError')
-            return { getFile: async () => ({ size: json.length, lastModified: Date.parse(date), text: async () => json }) }
+          getDirectoryHandle: async (directory: string) => {
+            if (directory !== 'apptochite-auto-separated-photos') throw new DOMException('Missing', 'NotFoundError')
+            return {
+              name: directory,
+              getFileHandle: async (name: string) => {
+                if (name === 'apptochite-auto-alt.json.commit') {
+                  return { getFile: async () => ({ size: stamp.length, text: async () => stamp }) }
+                }
+                if (name === 'apptochite-auto-alt.json') {
+                  return { getFile: async () => ({ size, lastModified, text: async () => json }) }
+                }
+                throw new DOMException('Missing', 'NotFoundError')
+              },
+            }
           },
         }) },
       })
@@ -315,7 +347,7 @@ it('blocks premature acceptance and saves only successful photos in picker order
   expect(convert).toHaveBeenCalledTimes(5)
   await click(button(ru.sharpening.accept))
   await waitFor(() => expect(router.state.location.pathname).toMatch(/^\/sharpenings\/\d+$/))
-  const [sh] = await db.sharpenings.toArray()
+  const [sh] = (await exportBackup(db)).data.sharpenings
   expect(sh.photosBefore).toEqual(['first', '2.jpg', '3.jpg', '4.jpg'])
   expect(sh.photosAfter).toBeUndefined()
 })
@@ -338,13 +370,13 @@ it('preserves both groups on repeat, allows removal while processing and blocks 
   await waitFor(() => expect(button(ru.sharpening.photoLimit).disabled).toBe(true))
   await click(button(ru.common.save))
   const after = ['keep', 'one', 'two', 'three', 'four']
-  expect((await db.sharpenings.get(id))?.photosAfter).toEqual(after)
+  expect((await getSharpeningWithPhotos(db, id))?.photosAfter).toEqual(after)
   await click(host.querySelector<HTMLInputElement>('[role=button] input[type=checkbox]')!)
   await click(host.querySelector<HTMLElement>('[role=button]:has(input[type=checkbox])')!)
   await waitFor(() => expect(router.state.location.pathname).toBe('/sharpenings/new'))
   await click(button(ru.sharpening.accept))
   await waitFor(() => expect(router.state.location.pathname).toMatch(/^\/sharpenings\/\d+$/))
-  const records = await db.sharpenings.toArray()
+  const records = (await exportBackup(db)).data.sharpenings
   expect(records).toHaveLength(2)
   for (const sh of records) expect(sh).toMatchObject({ clientId, photosBefore: before, photosAfter: after })
 })
@@ -362,7 +394,7 @@ it('ignores a late result and stops the batch after changing sharpening', async 
   await act(async () => gate.resolve('late'))
   expect(convert).toHaveBeenCalledTimes(1)
   await click(button(ru.common.save))
-  expect((await db.sharpenings.get(2))?.photosAfter).toEqual(['second'])
+  expect((await getSharpeningWithPhotos(db, 2))?.photosAfter).toEqual(['second'])
   expect((await db.sharpenings.get(1))?.photosAfter).toBeUndefined()
 })
 
@@ -407,7 +439,7 @@ it('removes the intended before photos on two rapid clicks and preserves the oth
   const remove = (name: string) => host.querySelector<HTMLButtonElement>('img[src="' + name + '"] ~ button')!
   await act(async () => { remove('a').click(); remove('b').click() })
   await waitFor(() => expect(host.querySelector('img[src="b"]')).toBeNull())
-  expect(await db.sharpenings.get(1)).toMatchObject({ photosBefore: ['c'], photosAfter: ['after'] })
+  expect(await getSharpeningWithPhotos(db, 1)).toMatchObject({ photosBefore: ['c'], photosAfter: ['after'] })
 })
 
 it('discards late report drawing and releases the preview on close', async () => {

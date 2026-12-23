@@ -1,4 +1,5 @@
 import type { AppTochiteDB, Client, Sharpening } from '../db/instance'
+import { getSharpeningPhotoTable, photosForSharpening } from '../db/sharpeningPhotos'
 import { uuid } from './uuid'
 
 export const TRASH_TTL_MS = 3 * 24 * 60 * 60 * 1000
@@ -65,19 +66,25 @@ export async function restoreBatch(database: AppTochiteDB, batchId: string): Pro
 }
 
 export async function purgeBatch(database: AppTochiteDB, batchId: string): Promise<void> {
-  await database.transaction('rw', [database.clients, database.sharpenings], async () => {
+  const photos = getSharpeningPhotoTable(database)
+  const tables = [database.clients, database.sharpenings]
+  await database.transaction('rw', photos ? [...tables, photos] : tables, async () => {
     const { clients, sharpenings } = await batchKeys(database, batchId)
     await database.clients.bulkDelete(clients)
+    if (photos) for (const { id } of sharpenings) await photosForSharpening(photos, id).delete()
     await database.sharpenings.bulkDelete(sharpenings.map(s => s.id))
   })
 }
 
 export async function purgeExpired(database: AppTochiteDB, now: Date = new Date()): Promise<number> {
   const threshold = new Date(now.getTime() - TRASH_TTL_MS)
-  return database.transaction('rw', [database.clients, database.sharpenings], async () => {
+  const photos = getSharpeningPhotoTable(database)
+  const tables = [database.clients, database.sharpenings]
+  return database.transaction('rw', photos ? [...tables, photos] : tables, async () => {
     const clients = await database.clients.where('deletedAt').between(new Date(0), threshold, true, true).primaryKeys()
     const sharpenings = await database.sharpenings.where('deletedAt').between(new Date(0), threshold, true, true).primaryKeys()
     await database.clients.bulkDelete(clients)
+    if (photos) for (const id of sharpenings) await photosForSharpening(photos, id).delete()
     await database.sharpenings.bulkDelete(sharpenings)
     return clients.length + sharpenings.length
   })

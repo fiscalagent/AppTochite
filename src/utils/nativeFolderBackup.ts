@@ -13,9 +13,12 @@
 // PWA-сборке Rollup ветку вырезает, нативный код в бандл не течёт.
 
 import { SafFolder } from '../plugins/safFolder'
+import { Capacitor } from '@capacitor/core'
+import { Directory, Encoding, Filesystem } from '@capacitor/filesystem'
 import { db as defaultDb } from '../db/instance'
 import type { AppTochiteDB } from '../db/instance'
 import { track } from '../services/analytics'
+import { uuid } from './uuid'
 import {
   exportBackup,
   isValidBackup,
@@ -115,17 +118,37 @@ export async function getNativeFolderMeta(database: AppTochiteDB = defaultDb): P
   return { lastAt, size, folderName }
 }
 
-async function writeBackupFile(database: AppTochiteDB, backup: BackupFile, uri: string): Promise<void> {
+let pendingFolderWrite = Promise.resolve()
+
+function writeBackupFile(database: AppTochiteDB, backup: BackupFile, uri: string): Promise<void> {
+  const write = pendingFolderWrite.then(() => publishBackup(database, backup, uri))
+  pendingFolderWrite = write.catch(() => {})
+  return write
+}
+
+async function publishBackup(database: AppTochiteDB, backup: BackupFile, uri: string): Promise<void> {
   // Защита от перезаписи пустой базой (клиент «Я» всегда есть).
   if (!isValidBackup(backup) || backup.data.clients.length === 0) {
     throw new Error('native folder backup aborted: DB appears empty')
   }
-  // Ротация: текущий файл → -prev (если есть).
+  const cache = { path: `saf-backup-${uuid()}.json`, directory: Directory.Cache, encoding: Encoding.UTF8 }
+  const json = JSON.stringify(backup)
+  const chunkSize = 256 * 1024
   try {
-    const cur = await SafFolder.readFile({ treeUri: uri, name: FILE })
-    await SafFolder.writeFile({ treeUri: uri, name: FILE_PREV, data: cur.data })
-  } catch { /* первого файла ещё нет */ }
-  await SafFolder.writeFile({ treeUri: uri, name: FILE, data: JSON.stringify(backup) })
+    for (let start = 0; start < json.length;) {
+      let end = Math.min(start + chunkSize, json.length)
+      const last = json.charCodeAt(end - 1)
+      // Не разрезаем суррогатную пару на границе независимых преобразований в UTF-8.
+      if (end < json.length && last >= 0xd800 && last <= 0xdbff) end--
+      const options = { ...cache, data: json.slice(start, end) }
+      if (start === 0) await Filesystem.writeFile(options)
+      else await Filesystem.appendFile(options)
+      start = end
+    }
+    await SafFolder.publishBackup({ treeUri: uri, cacheName: cache.path })
+  } finally {
+    await Filesystem.deleteFile(cache).catch(() => {})
+  }
   await database.settings.bulkPut([
     { key: LAST_AT_KEY, value: new Date().toISOString() },
     { key: LAST_SIG_KEY, value: dataSignature(backup.data) },
@@ -254,16 +277,24 @@ export async function saveNativeFolderBackupNow(database: AppTochiteDB = default
   }
 }
 
-// Чтение текущего файла из папки — для «Восстановить из папки».
+// Предыдущая копия доступна при прерывании записи текущей у SAF-провайдера.
 export async function readNativeFolderBackup(database: AppTochiteDB = defaultDb): Promise<BackupFile | null> {
   const uri = await getFolderUri(database)
   if (!uri) return null
-  try {
-    const res = await SafFolder.readFile({ treeUri: uri, name: FILE })
-    return JSON.parse(res.data, reviveDates) as BackupFile
-  } catch {
-    return null
+  for (const name of [FILE, FILE_PREV]) {
+    const cache = { path: `saf-backup-${uuid()}.json`, directory: Directory.Cache }
+    try {
+      const staged = await SafFolder.stageBackupForRead({ treeUri: uri, name, cacheName: cache.path })
+      const response = await fetch(Capacitor.convertFileSrc(staged.uri), { cache: 'no-store' })
+      if (!response.ok) continue
+      const backup: unknown = JSON.parse(await response.text(), reviveDates)
+      if (isValidBackup(backup)) return backup
+    } catch { /* Проверяем предыдущую копию. */ }
+    finally {
+      await Filesystem.deleteFile(cache).catch(() => {})
+    }
   }
+  return null
 }
 
 // Авто-бэкап (без жеста): только если включён, доступ жив и данные изменились.

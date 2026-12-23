@@ -657,6 +657,7 @@ export default function BackupScreen() {
       if (fileInputRef.current) fileInputRef.current.value = ''
     } catch (error) {
       showToast(importError(error, t.backup.mergeError))
+    } finally {
       setMerging(false)
     }
   }
