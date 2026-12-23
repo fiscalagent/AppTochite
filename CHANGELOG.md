@@ -1,3 +1,10 @@
+# [2.12.0](https://github.com/fiscalagent/AppTochite/compare/v2.11.7...v2.12.0) (2026-12-23)
+
+
+### feat
+
+* **backup:** ускорить запуск и защитить резервные копии ([](https://github.com/fiscalagent/AppTochite/commit/84490effead7bcdfcde0c34cc2a9048139fa7ec3))
+
 ## [2.11.7](https://github.com/fiscalagent/AppTochite/compare/v2.11.6...v2.11.7) (2026-12-22)
 
 

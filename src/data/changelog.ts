@@ -7,6 +7,13 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '2.12.0',
+    date: '2026-12-23',
+    changes: [
+      '**backup:** ускорить запуск и защитить резервные копии',
+    ],
+  },
+  {
     version: '2.11.7',
     date: '2026-12-22',
     changes: [
