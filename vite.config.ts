@@ -55,7 +55,7 @@ export default defineConfig(({ mode }) => {
                     type: 'image/png',
                   },
                   {
-                    src: 'maskable-icon-512x512-winter-full.png',
+                    src: 'maskable-icon-512x512-winter.png',
                     sizes: '512x512',
                     type: 'image/png',
                     purpose: 'maskable',
