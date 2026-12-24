@@ -1,3 +1,10 @@
+## [3.0.1](https://github.com/fiscalagent/AppTochite/compare/v3.0.0...v3.0.1) (2026-12-24)
+
+
+### fix
+
+* **ui:** обновить новогодние иконки и исправить описание версии 3.0.0 ([](https://github.com/fiscalagent/AppTochite/commit/9a51d1259c085dfd9348bdfd831ed536c73a0b2c))
+
 # [3.0.0](https://github.com/fiscalagent/AppTochite/compare/v2.12.0...v3.0.0) (2026-12-24)
 
 

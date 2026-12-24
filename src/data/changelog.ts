@@ -7,6 +7,13 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '3.0.1',
+    date: '2026-12-24',
+    changes: [
+      'обновить новогодние иконки и исправить описание версии 3.0.0',
+    ],
+  },
+  {
     version: '3.0.0',
     date: '2026-12-24',
     changes: [
