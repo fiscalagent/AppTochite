@@ -109,16 +109,25 @@ jobs:
           set -euo pipefail
           gh release download "$TAG" --pattern app-release.apk --output "$RUNNER_TEMP/previous.apk"
           aapt=$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -V | tail -1)
-          apksigner=$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -1)
+          apksigner="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          if [[ ! -x "$apksigner" ]]; then sdkmanager "build-tools;36.0.0"; fi
           old_package=$("$aapt" dump badging "$RUNNER_TEMP/previous.apk" | awk '/^package: / { print $2, $3, $4 }')
           new_package=$("$aapt" dump badging "$APK" | awk '/^package: / { print $2, $3, $4 }')
           if [[ -z "$old_package" || "$old_package" != "$new_package" ]]; then
             echo "::error::The rebuilt APK must keep the package name and both version numbers"
             exit 1
           fi
-          old_certificate=$("$apksigner" verify --print-certs "$RUNNER_TEMP/previous.apk" | grep '^Signer #1 certificate SHA-256 digest: ')
-          new_certificate=$("$apksigner" verify --print-certs "$APK" | grep '^Signer #1 certificate SHA-256 digest: ')
-          if [[ "$old_certificate" != "$new_certificate" ]]; then
+          certificate_digest() {
+            local report
+            if ! report=$("$apksigner" verify --print-certs "$1"); then
+              echo "::error::apksigner could not verify $1" >&2
+              return 1
+            fi
+            printf '%s\n' "$report" | awk 'tolower($0) ~ /certificate sha-256 digest:/ && length($NF) == 64 && $NF ~ /^[[:xdigit:]]+$/ {print tolower($NF)}'
+          }
+          old_certificate=$(certificate_digest "$RUNNER_TEMP/previous.apk")
+          new_certificate=$(certificate_digest "$APK")
+          if [[ ! "$old_certificate" =~ ^[0-9a-f]{64}$ || "$old_certificate" != "$new_certificate" ]]; then
             echo "::error::The rebuilt APK must use the previous APK signing certificate"
             exit 1
           fi
