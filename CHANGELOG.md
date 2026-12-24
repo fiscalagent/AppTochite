@@ -1,3 +1,17 @@
+# [3.0.0](https://github.com/fiscalagent/AppTochite/compare/v2.12.0...v3.0.0) (2026-12-24)
+
+
+### feat
+
+* **backup:** ускорить работу с фотографиями и защитить восстановление ([](https://github.com/fiscalagent/AppTochite/commit/6c1ca2aa6d2c5c1be7f4e5058cc0ad62996c3b50))
+* **ui:** добавить новогодний декор на главный экран ([](https://github.com/fiscalagent/AppTochite/commit/07a53bb5b525ea1c0fe4792631b2c8c54d7837d1))
+
+
+### BREAKING CHANGE
+
+* **backup:** локальная база обновляется до схемы v12. Для возврата к
+версии со схемой v11 нужно импортировать совместимый JSON в чистую базу.
+
 # [2.12.0](https://github.com/fiscalagent/AppTochite/compare/v2.11.7...v2.12.0) (2026-12-23)
 
 
