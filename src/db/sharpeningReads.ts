@@ -1,5 +1,6 @@
 import Dexie from 'dexie'
-import type { AppTochiteDB, Sharpening, SharpeningStatus } from './db'
+import type { AppTochiteDB, SharpeningStatus } from './db'
+import type { PhotoGroup, StoredSharpening } from './sharpeningPhotos'
 
 // Индекс содержит только записи с заданной датой удаления.
 export function countLive(db: AppTochiteDB, name: 'clients' | 'sharpenings') {
@@ -68,10 +69,13 @@ export function clientHistoryIds(db: AppTochiteDB, clientId: number, knife: stri
   })
 }
 
-function summary(sh: Sharpening) {
+function summary(sh: StoredSharpening) {
   const { id, clientId, knifeBrand, receivedAt, price, status } = sh
+  let thumbGroup: PhotoGroup | undefined
+  if (sh.photoCounts?.photosAfter) thumbGroup = 'photosAfter'
+  else if (sh.photoCounts?.photosBefore) thumbGroup = 'photosBefore'
   return { id, clientId, knifeBrand, receivedAt, price, status,
-    thumb: sh.photosAfter?.[0] ?? sh.photosBefore?.[0] }
+    thumb: sh.photosAfter?.[0] ?? sh.photosBefore?.[0], thumbGroup }
 }
 
 export async function readPage(db: AppTochiteDB, ids: number[]) {

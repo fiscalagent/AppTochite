@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
 import { db } from '../db/instance'
+import { resumeSharpeningPhotoMigration } from '../db/migrateSharpeningPhotos'
 import { performOPFSBackup, performFolderBackup } from '../utils/backup'
 import { performCloudBackup } from '../utils/cloudBackup'
 import { launchCheckpoint, markLaunch } from '../utils/launchGuard'
@@ -96,6 +97,11 @@ export function AutoBackupProvider({ children }: { children: React.ReactNode }) 
       if (IS_CAPACITOR) markLaunch('opfs')
       try {
         await performOPFSBackup(db)
+        runWhenIdle(() => {
+          void resumeSharpeningPhotoMigration(db).catch(error => {
+            console.error('[AppTochite] photo migration paused:', error)
+          })
+        })
         if (IS_CAPACITOR) markLaunch('opfs-ok')
       } catch {
         if (IS_CAPACITOR) markLaunch('skipped-or-failed')

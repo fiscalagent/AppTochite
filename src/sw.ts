@@ -2,8 +2,9 @@
 
 import { precacheAndRoute, cleanupOutdatedCaches, createHandlerBoundToURL } from 'workbox-precaching'
 import { registerRoute, NavigationRoute } from 'workbox-routing'
-import { commitOPFSBackup, withOPFSBackupLock } from './utils/opfsBackupFile'
+import { commitOPFSBackup, getOPFSBackupDirectory, withOPFSBackupLock } from './utils/opfsBackupFile'
 import { readAutoBackupFromIDB } from './utils/autoBackupSnapshot'
+import { SHARPENING_PHOTOS_STORE } from './db/sharpeningPhotos'
 
 // Расширяем тип ServiceWorkerGlobalScope для __WB_MANIFEST.
 declare const self: ServiceWorkerGlobalScope & {
@@ -68,7 +69,8 @@ async function performOPFSBackupFromSW(): Promise<void> {
     idb = await openIDB()
     const file = await readAutoBackupFromIDB(idb)
     if (!file) return
-    const root = await navigator.storage.getDirectory()
+    const root = await getOPFSBackupDirectory(await navigator.storage.getDirectory(),
+      idb.objectStoreNames.contains(SHARPENING_PHOTOS_STORE))
     await commitOPFSBackup(root, file)
   } catch { /* silent */ } finally {
     idb?.close()

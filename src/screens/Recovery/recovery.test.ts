@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { AppTochiteDB } from '../../db/db'
+import { getSharpeningWithPhotos } from '../../db/sharpeningPhotos'
 import { restoreBackup } from '../../utils/backup'
 import { inspectDevice, parseRecovery } from './recovery'
 
@@ -18,7 +19,7 @@ describe('isolated recovery', () => {
       await db.clients.add({ name: 'Previous', isSelf: true, createdAt: new Date() })
       await expect(inspectDevice(db)).resolves.toEqual([1, 0])
       await restoreBackup(db, parse({}, version))
-      expect(await db.sharpenings.get(1)).toMatchObject({ ...row, receivedAt: new Date(date) })
+      expect(await getSharpeningWithPhotos(db, 1)).toMatchObject({ ...row, receivedAt: new Date(date) })
       expect(await db.clients.get(7)).toMatchObject({ name: 'Test' })
     } finally { await db.delete() }
   })

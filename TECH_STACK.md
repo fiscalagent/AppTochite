@@ -21,6 +21,7 @@
 | Хранилище | Dexie.js (IndexedDB) | 4+ |
 | Офлайн / SW | Workbox (`vite-plugin-pwa`) | 1+ |
 | Нативная обёртка | Capacitor (Android APK, off-store) | 8+ |
+| Сборка Android | Gradle Wrapper с проверкой SHA-256 дистрибутива, Android Gradle Plugin, JDK | 8.14.6-all, 8.13.0, 21 |
 | QR-код | `qrcode` (цифровая визитка) | 1.5+ |
 | Импорт таблиц | `read-excel-file` (xlsx/csv справочников) | 9+ |
 | Камера | Web Camera API (PWA) / `@capacitor/camera` (APK) | — |
@@ -66,7 +67,7 @@ apptochite/
 │   ├── contexts/                ← AutoBackupContext — единая точка автобэкапа
 │   ├── plugins/                  ← обёртки нативных Capacitor-плагинов (SAF-папка)
 │   ├── i18n/                      ← слой мультиязычности ru/en (см. docs/i18n-plan.md)
-│   ├── db/                        ← Dexie-схема (v11), типы, seed, preMigrationSnapshot
+│   ├── db/                        ← Dexie-схема (v12), типы, seed, preMigrationSnapshot
 │   ├── data/                       ← changelog.ts, gritTable.ts
 │   ├── services/                    ← analytics.ts, bugReport.ts
 │   ├── components/                   ← переиспользуемые UI-компоненты (30+)
@@ -81,10 +82,14 @@ apptochite/
 
 ---
 
-## Схема БД (Dexie, текущая версия v11)
+## Схема БД (Dexie, рабочая версия v12)
 
-Таблицы: `clients`, `sharpenings`, `stones`, `steels`, `knives`, `meta`, `settings`, `analyticsQueue`.
+Таблицы: `clients`, `sharpenings`, `sharpeningPhotos`, `stones`, `steels`, `knives`, `meta`, `settings`, `analyticsQueue`.
 `updatedAt` есть у всех сущностей (last-write-wins для merge-бэкапа). `settings` и `analyticsQueue` — device-specific, **не входят в JSON-бэкап**. `guid` — кросс-устройственная идентичность `clients`/`sharpenings` (merge сопоставляет по нему, не по автоинкрементному `id`).
+
+В v12 `sharpeningPhotos` хранит исходные строки снимков с ключом `[sharpeningId+group+position]`. Поле `photoCounts` в заточке задаёт число фото для каждой присутствующей группы. Отсутствующая группа и пустой массив различаются. При переходе доступны встроенные фото старых записей и отдельные фото уже обработанных записей. Каждая заточка переносится целиком, отметка прогресса хранится в `settings` и фиксируется в транзакции пакета. Фоновый перенос запускается после успешной записи OPFS. Для v12 текущие слоты OPFS находятся в отдельном каталоге `apptochite-auto-separated-photos`. Внешний JSON сохраняет `photosBefore` и `photosAfter`.
+
+Папочный канал Android передаёт JSON в кэш приложения порциями UTF-8. SAF-плагин читает кэш и документы потоками. Сообщения Capacitor для публикации и чтения содержат имена файлов и URI. Перед записью текущего файла плагин копирует полноценный текущий JSON в `apptochite-auto-prev.json`. Если ротация завершилась ошибкой, запись текущего пропускается. При недоступном или усечённом текущем файле экран восстановления читает предыдущий через кэш. Во время повторной записи усечённый файл пропускается при ротации.
 
 ```ts
 // src/db/db.ts
@@ -198,7 +203,7 @@ export interface AnalyticsQueueItem { // офлайн-буфер аналити�
   queuedAt: Date
 }
 
-// Версии схемы (CURRENT_SCHEMA_VERSION = 11):
+// Версии схемы (CURRENT_SCHEMA_VERSION = 12):
 // v1 — initial: clients, sharpenings, stones, steels, knives
 // v2 — grit index on stones
 // v3 — meta table (seedVersion)
@@ -210,6 +215,7 @@ export interface AnalyticsQueueItem { // офлайн-буфер аналити�
 // v9 — guid у clients/sharpenings — кросс-устройственная идентичность для merge
 // v10 — составные индексы [clientId+status], [clientId+knifeBrand] (дешёвые key-only подсчёты)
 // v11 — составные индексы [status+receivedAt], [clientId+receivedAt] (постраничная загрузка без фото)
+// v12 — отдельная таблица фото заточек. Транзакция обновления только добавляет таблицу.
 ```
 
 ---

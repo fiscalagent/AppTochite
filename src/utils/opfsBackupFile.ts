@@ -1,6 +1,16 @@
 const LEGACY_SLOT = 'apptochite-auto.json'
 const ALTERNATE_SLOT = 'apptochite-auto-alt.json'
 const LOCK_NAME = 'apptochite-opfs-backup'
+const SEPARATED_PHOTOS_DIRECTORY = 'apptochite-auto-separated-photos'
+
+export async function getOPFSBackupDirectory(root: FileSystemDirectoryHandle, separatedPhotos: boolean) {
+  return separatedPhotos ? root.getDirectoryHandle(SEPARATED_PHOTOS_DIRECTORY, { create: true }) : root
+}
+
+export async function openOPFSBackupDirectory(root: FileSystemDirectoryHandle, separatedPhotos: boolean) {
+  // Старый Service Worker может записать в корень копию без вынесенных фото.
+  return separatedPhotos ? root.getDirectoryHandle(SEPARATED_PHOTOS_DIRECTORY) : root
+}
 
 interface FileStamp {
   size: number
@@ -61,7 +71,7 @@ async function* committedFiles(root: FileSystemDirectoryHandle) {
   }
   // До первого обновления старый файл не имеет указателя. Не выдаём за него
   // неподтверждённый слот после перехода на ротацию.
-  if (slots.every(({ stamp }) => stamp === null)) {
+  if (root.name !== SEPARATED_PHOTOS_DIRECTORY && slots.every(({ stamp }) => stamp === null)) {
     const file = await findFile(root, LEGACY_SLOT)
     if (file?.size) yield { file, name: LEGACY_SLOT, generation: 0 }
   }
