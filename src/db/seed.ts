@@ -1695,7 +1695,7 @@ const SEED_MIGRATIONS: Array<(db: AppTochiteDB) => Promise<void>> = [
   async (db) => {
     const alphaStones = await db.stones.where('brand').equals('TSPROF Alpha').toArray();
     for (const stone of alphaStones) {
-      if (stone.type === 'galvanic' && stone.id != null) {
+      if (!stone.isCustom && stone.type === 'galvanic' && stone.id != null) {
         await db.stones.update(stone.id, { type: 'diamond', category: 'diamond' });
       }
     }
@@ -1944,17 +1944,14 @@ export async function syncStonesCatalog(targetDb: AppTochiteDB): Promise<void> {
   const catalog = locale === 'en' ? STONES_CATALOG_EN : STONES_CATALOG_RU
   const hash = catalogHash(catalog)
 
-  const [storedHash, storedLocale] = await Promise.all([
-    targetDb.meta.get('stonesCatalogHash'),
-    targetDb.meta.get('stonesCatalogLocale'),
-  ])
-
-  // Каталог актуален для текущей локали — ничего не делаем
-  if (storedHash?.value === hash && storedLocale?.value === locale) return
-
-  // Смена локали или обновление каталога: заменяем isCustom=false камни.
-  // Камни пользователя (isCustom=true) не затрагиваются никогда.
   await targetDb.transaction('rw', [targetDb.stones, targetDb.meta], async () => {
+    const [storedHash, storedLocale] = await Promise.all([
+      targetDb.meta.get('stonesCatalogHash'),
+      targetDb.meta.get('stonesCatalogLocale'),
+    ])
+    if (storedHash?.value === hash && storedLocale?.value === locale) return
+
+    // Смена локали или обновление каталога заменяет только системные камни.
     await targetDb.stones.filter(s => !s.isCustom).delete()
     await targetDb.stones.bulkAdd(catalog.map(s => ({ ...s, updatedAt: new Date(0) })))
     await targetDb.meta.put({ key: 'stonesCatalogHash', value: hash })
@@ -1963,14 +1960,15 @@ export async function syncStonesCatalog(targetDb: AppTochiteDB): Promise<void> {
 }
 
 // Гарантирует существование клиента «Я» при каждом запуске приложения.
-// Выполняется вне миграционной транзакции — «Я» создаётся раньше справочников,
-// поэтому сбой большой транзакции не лишает пользователя нулевого клиента.
+// Отдельная транзакция фиксирует клиента до обновления справочников.
 async function ensureSelfClient(targetDb: AppTochiteDB): Promise<void> {
-  const hasSelf = (await targetDb.clients.filter(c => c.isSelf).count()) > 0;
-  if (!hasSelf) {
+  await targetDb.transaction('rw', targetDb.clients, async () => {
+    const self = await targetDb.clients.filter(c => c.isSelf).first();
+    if (self) return;
+
     const now = new Date();
     await targetDb.clients.add({ name: 'Я', isSelf: true, createdAt: now, updatedAt: now, guid: uuid() });
-  }
+  });
 }
 
 // ─── Точка входа ─────────────────────────────────────────────────────────────
@@ -1982,11 +1980,17 @@ export async function seedDatabaseWith(targetDb: AppTochiteDB): Promise<void> {
   const currentVersion = (stored?.value as number) ?? 0;
 
   for (let v = currentVersion; v < SEED_MIGRATIONS.length; v++) {
+    const stepVersion = v + 1;
     // Каждая миграция и обновление версии — в одной транзакции.
     // Если приложение упадёт в середине — миграция повторится при следующем запуске.
     await targetDb.transaction('rw', [targetDb.clients, targetDb.stones, targetDb.steels, targetDb.knives, targetDb.meta], async () => {
+      // Пока транзакция ждала, этот шаг могло завершить другое соединение.
+      const meta = await targetDb.meta.get('seedVersion');
+      const latestVersion = (meta?.value as number) ?? 0;
+      if (latestVersion >= stepVersion) return;
+
       await SEED_MIGRATIONS[v](targetDb);
-      await targetDb.meta.put({ key: 'seedVersion', value: v + 1 });
+      await targetDb.meta.put({ key: 'seedVersion', value: stepVersion });
     });
   }
 

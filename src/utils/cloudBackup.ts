@@ -1,5 +1,5 @@
 import type { AppTochiteDB } from '../db/instance'
-import { exportBackup, dataSignature, localDayStr, type BackupFile } from './backup'
+import { getExternalBackupSnapshot, localDayStr, withExternalBackupLock } from './backup'
 import { track } from '../services/analytics'
 import { uuid } from './uuid'
 
@@ -8,6 +8,7 @@ import { uuid } from './uuid'
 const YANDEX_TOKEN_KEY = 'yandexToken'
 const YANDEX_AUTO_KEY = 'yandexAutoBackup'
 const YANDEX_LAST_AT_KEY = 'yandexLastBackupAt'
+const YANDEX_LAST_FILE_KEY = 'yandexLastBackupFile'
 const YANDEX_LAST_SIG_KEY = 'yandexLastBackupSig'      // сигнатура данных последней успешной заливки
 const CLOUD_DEVICE_ID_KEY = 'cloudDeviceId'            // стабильный id устройства для имён снапшотов
 
@@ -32,6 +33,7 @@ export async function removeYandexToken(database: AppTochiteDB): Promise<void> {
   await database.settings.bulkDelete([
     YANDEX_TOKEN_KEY,
     YANDEX_LAST_AT_KEY,
+    YANDEX_LAST_FILE_KEY,
     YANDEX_AUTO_KEY,        // иначе авто-бэкап молча оживёт при переподключении
     YANDEX_LAST_SIG_KEY,
   ])
@@ -150,8 +152,8 @@ export class YandexApiError extends Error {
 }
 
 // Сырая заливка готового бэкапа. Без побочных эффектов на settings.
-async function putBackup(token: string, backup: BackupFile, deviceId: string): Promise<'ok' | 'auth-error' | 'error'> {
-  const path = `${APP_FOLDER}${backupFilename(deviceId)}`
+async function putBackup(token: string, file: Blob, filename: string): Promise<'ok' | 'auth-error' | 'error'> {
+  const path = `${APP_FOLDER}${filename}`
 
   // Получаем URL для загрузки
   const uploadLinkRes = await fetch(
@@ -166,7 +168,7 @@ async function putBackup(token: string, backup: BackupFile, deviceId: string): P
   // Загружаем файл
   const uploadRes = await fetch(href, {
     method: 'PUT',
-    body: JSON.stringify(backup),
+    body: file,
     headers: { 'Content-Type': 'application/json' },
   })
   if (!uploadRes.ok) return 'error'
@@ -174,82 +176,71 @@ async function putBackup(token: string, backup: BackupFile, deviceId: string): P
   return 'ok'
 }
 
-// Фиксируем успешную заливку: время и сигнатуру данных. Затем ротация.
-async function recordUploadSuccess(database: AppTochiteDB, backup: BackupFile, token: string, deviceId: string): Promise<void> {
-  await database.settings.bulkPut([
+async function publishBackup(database: AppTochiteDB, token: string, file: Blob, signature: string) {
+  const deviceId = await getCloudDeviceId(database)
+  const filename = backupFilename(deviceId)
+  const confirmed = (await database.settings.get(YANDEX_LAST_FILE_KEY))?.value
+  await rotateSnapshots(token, deviceId, filename, confirmed)
+
+  const result = await putBackup(token, file, filename)
+  if (result !== 'ok') return result
+
+  await database.transaction('rw', database.settings, () => database.settings.bulkPut([
     { key: YANDEX_LAST_AT_KEY, value: new Date().toISOString() },
-    { key: YANDEX_LAST_SIG_KEY, value: dataSignature(backup.data) },
-  ])
-  await rotateSnapshots(token, deviceId).catch(() => {})
+    { key: YANDEX_LAST_SIG_KEY, value: signature },
+    { key: YANDEX_LAST_FILE_KEY, value: filename },
+  ]))
+  return 'ok'
 }
 
-// Ручная заливка («Сохранить сейчас») — без дневного гейта и проверки изменений.
+// Ручная заливка («Сохранить сейчас») всегда публикует свежий снимок.
 export async function uploadToYandex(
   database: AppTochiteDB,
   token: string,
 ): Promise<'ok' | 'auth-error' | 'error'> {
   try {
-    const backup = await exportBackup(database)
-    if (!backup.data.clients.length) return 'error'
+    return await withExternalBackupLock(database, 'yandex', async () => {
+      const snapshot = await getExternalBackupSnapshot(database)
+      if (!snapshot) return 'error'
 
-    const deviceId = await getCloudDeviceId(database)
-    const result = await putBackup(token, backup, deviceId)
-    if (result !== 'ok') return result
-
-    await recordUploadSuccess(database, backup, token, deviceId)
-    return 'ok'
-  } catch {
-    return 'error'
+      return publishBackup(database, token, snapshot.file, snapshot.signature)
+    })
+  } catch (error) {
+    return error instanceof YandexApiError && error.status === 401 ? 'auth-error' : 'error'
   }
 }
 
-// Ротация — только снапшоты ЭТОГО устройства (свой префикс). Файлы других устройств
-// и старые файлы без device-id это устройство не трогает.
-async function rotateSnapshots(token: string, deviceId: string): Promise<void> {
+// Освобождаем место под сегодняшнюю копию, сохраняя самые свежие снимки устройства.
+async function rotateSnapshots(token: string, deviceId: string, filename: string, confirmed: unknown): Promise<void> {
   const snapshots = await listYandexSnapshots(token, deviceId)
-  const own = snapshots.filter(s => s.deviceId === deviceId)
-  const toDelete = own.slice(MAX_SNAPSHOTS)
-  for (const snap of toDelete) {
+  const older = snapshots.filter(s => s.deviceId === deviceId && s.name !== filename)
+  const keepConfirmed = older.some(s => s.name === confirmed) ? 1 : 0
+  const removable = older.filter(s => s.name !== confirmed)
+  for (const snap of removable.slice(MAX_SNAPSHOTS - 1 - keepConfirmed)) {
     const path = `${APP_FOLDER}${snap.name}`
-    await fetch(
+    const res = await fetch(
       `${DISK_API}/resources?path=${encodeURIComponent(path)}&permanently=true`,
       { method: 'DELETE', headers: { Authorization: `OAuth ${token}` } }
-    ).catch(() => {})
+    )
+    if (!res.ok && res.status !== 404) throw new YandexApiError(res.status)
   }
 }
 
-// ─── Auto-backup entry point ──────────────────────────────────────────────────
-// Вызывается из AutoBackupContext параллельно с performFolderBackup.
-// Тихо завершается если токена нет или авто-бэкап отключён.
-//
-// Гейт на заливку — СИГНАТУРА данных, а не календарный день. Раньше был
-// дневной гейт (раз в сутки), но он терял правки того же дня: если первая
-// проверка дня прошла на неизменных данных, добавленное позже до завтра в
-// облако не попадало («добавил сегодня — авто не сохранило»); тот же баг был
-// найден и исправлен для папочного авто-бэкапа в APK, см.
-// `performNativeFolderBackup` в nativeFolderBackup.ts. Дневной гейт заводили
-// ради экономии тяжёлого exportBackup, но экономии не было: exportBackup всё
-// равно выполняется на каждом фокусе в performOPFSBackup. Поэтому заливаем при
-// любом изменении данных; сигнатура не даёт заливать одно и то же повторно.
 export async function performCloudBackup(database: AppTochiteDB): Promise<void> {
-  const [token, autoEnabled] = await Promise.all([
-    getYandexToken(database),
-    getCloudAutoBackup(database),
-  ])
-  if (!token || !autoEnabled) return
+  await withExternalBackupLock(database, 'yandex', async () => {
+    const [token, autoEnabled] = await Promise.all([
+      getYandexToken(database),
+      getCloudAutoBackup(database),
+    ])
+    if (!token || !autoEnabled) return
 
-  const backup = await exportBackup(database)
-  if (!backup.data.clients.length) return
+    const snapshot = await getExternalBackupSnapshot(database, YANDEX_LAST_SIG_KEY)
+    if (!snapshot) return
 
-  const sigEntry = await database.settings.get(YANDEX_LAST_SIG_KEY)
-  if (dataSignature(backup.data) === sigEntry?.value) return // ничего не изменилось
-
-  const deviceId = await getCloudDeviceId(database)
-  const result = await putBackup(token, backup, deviceId)
-  if (result !== 'ok') return
-
-  await recordUploadSuccess(database, backup, token, deviceId)
-  track('cloud_upload', { trigger: 'auto' }).catch(() => {})
+    const result = await publishBackup(database, token, snapshot.file, snapshot.signature)
+    if (result !== 'ok') return
+    track('cloud_upload', { trigger: 'auto' }).catch(() => {})
+  })
 }
 
 // ─── OAuth helpers ────────────────────────────────────────────────────────────

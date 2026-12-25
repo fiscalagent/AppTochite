@@ -1,9 +1,11 @@
 import { Filesystem } from '@capacitor/filesystem'
+import { liveQuery } from 'dexie'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { AppTochiteDB } from '../db/db'
 import { SafFolder } from '../plugins/safFolder'
+import duplicateClientBackup from '../test-fixtures/backup-duplicate-client.json'
 import { exportBackup } from './backup'
-import { readNativeFolderBackup, saveNativeFolderBackupNow } from './nativeFolderBackup'
+import { getLastAutoSkip, readNativeFolderBackup, saveNativeFolderBackupNow } from './nativeFolderBackup'
 
 vi.mock('@capacitor/filesystem', async importOriginal => ({
   ...await importOriginal<typeof import('@capacitor/filesystem')>(),
@@ -76,17 +78,47 @@ it('reads the previous backup when the current cached copy is truncated', async 
   const backup = {
     version: 2,
     exportedAt: '2026-01-01T00:00:00.000Z',
-    data: { clients: [{ id: 1, name: 'Previous' }], sharpenings: [], steels: [], stones: [], knives: [] },
+    data: { clients: [{ id: 1, name: 'Previous', createdAt: '2026-01-01T00:00:00.000Z' }], sharpenings: [], steels: [], stones: [], knives: [] },
   }
   vi.stubGlobal('fetch', vi.fn()
     .mockResolvedValueOnce(new Response('{"version":2,'))
     .mockResolvedValueOnce(new Response(JSON.stringify(backup))))
 
-  expect(await readNativeFolderBackup(database)).toMatchObject({
+  expect(await readNativeFolderBackup(database, true)).toMatchObject({
     ...backup,
-    exportedAt: new Date(backup.exportedAt),
+    data: { ...backup.data, clients: [{ ...backup.data.clients[0], createdAt: new Date(backup.exportedAt) }] },
   })
   expect(vi.mocked(SafFolder.stageBackupForRead).mock.calls.map(([options]) => options.name))
     .toEqual(['apptochite-auto.json', 'apptochite-auto-prev.json'])
   expect(Filesystem.deleteFile).toHaveBeenCalledTimes(2)
+})
+
+it('reports ambiguous current SAF data and clears its staged cache', async () => {
+  vi.mocked(SafFolder.stageBackupForRead).mockResolvedValue({ uri: 'file:///cache/current.json' })
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify(duplicateClientBackup))))
+
+  await expect(readNativeFolderBackup(database, true)).rejects.toMatchObject({ reason: 'duplicateId', table: 'clients' })
+  expect(SafFolder.stageBackupForRead).toHaveBeenCalledOnce()
+  expect(Filesystem.deleteFile).toHaveBeenCalledOnce()
+})
+
+it('updates the observed warning only after a successful folder save', async () => {
+  await database.clients.add({ name: 'Self', isSelf: true, createdAt: new Date(0) })
+  await database.settings.put({ key: 'nativeFolderSkipMark', value: '2026-12-24:no_access' })
+  vi.mocked(SafFolder.checkAccess).mockResolvedValue({ granted: true })
+  vi.mocked(Filesystem.writeFile).mockResolvedValue({ uri: 'file:///cache/test.json' })
+  vi.mocked(SafFolder.publishBackup).mockRejectedValueOnce(new Error('write failed')).mockResolvedValueOnce(undefined)
+  const observed = vi.fn()
+  const subscription = liveQuery(() => getLastAutoSkip(database)).subscribe(observed)
+  try {
+    await vi.waitFor(() => expect(observed).toHaveBeenLastCalledWith({ day: '2026-12-24', reason: 'no_access' }))
+    expect(await saveNativeFolderBackupNow(database)).toMatchObject({ status: 'error' })
+    expect(await getLastAutoSkip(database)).toEqual({ day: '2026-12-24', reason: 'no_access' })
+    expect(await saveNativeFolderBackupNow(database)).toEqual({ status: 'ok' })
+    await vi.waitFor(() => expect(observed).toHaveBeenLastCalledWith(null))
+    await database.settings.put({ key: 'nativeFolderSkipMark', value: '2026-12-24:no_access' })
+    await vi.waitFor(() => expect(observed).toHaveBeenLastCalledWith({ day: '2026-12-24', reason: 'no_access' }))
+  } finally {
+    subscription.unsubscribe()
+  }
 })

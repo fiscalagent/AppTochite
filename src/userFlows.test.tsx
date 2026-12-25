@@ -7,10 +7,14 @@ import { ToastProvider } from './components/Toast/ToastContext'
 import BottomNav from './components/BottomNav/BottomNav'
 import { db } from './db/instance'
 import { getSharpeningWithPhotos } from './db/sharpeningPhotos'
-import { exportBackup } from './utils/backup'
+import { exportBackup, restoreBackup } from './utils/backup'
+import { parseBackup } from './utils/backupImport'
 import { LocaleProvider } from './i18n'
 import { ru } from './i18n/dict/ru'
 import BackupScreen from './screens/Backup/BackupScreen'
+import { Recovery } from './screens/Recovery/entry'
+import duplicateClientBackup from './test-fixtures/backup-duplicate-client.json'
+import { mockOPFS } from './test-fixtures/mockOPFS'
 import ClientCard from './screens/Clients/ClientCard'
 import ClientForm from './screens/Clients/ClientForm'
 import ClientList from './screens/Clients/ClientList'
@@ -92,6 +96,7 @@ async function importText(text: string, size?: number) {
   Object.defineProperty(file, 'text', { value: async () => text })
   Object.defineProperty(input, 'files', { configurable: true, value: [file] })
   await act(async () => input.dispatchEvent(new Event('change', { bubbles: true })))
+  await waitFor(() => expect(host.textContent).not.toContain(ru.backup.reading))
 }
 
 function replaceDialog(): Element {
@@ -112,7 +117,118 @@ const legacyBackup = {
   },
 }
 
+describe.each(['regular', 'recovery'] as const)('%s JSON import', screen => {
+  async function renderImportScreen() {
+    if (screen === 'regular') await renderAt('/backup')
+    else await act(async () => root.render(<Recovery interrupted={false} onNormal={() => {}} />))
+  }
+
+  it.each([
+    ['client ID', duplicateClientBackup, ru.backup.validation.duplicateId(ru.backup.validation.tables.clients)],
+    ['sharpening ID', { ...legacyBackup, data: { ...legacyBackup.data, sharpenings: [
+      legacyBackup.data.sharpenings[0], { ...legacyBackup.data.sharpenings[0], deletedAt: date },
+    ] } }, ru.backup.validation.duplicateId(ru.backup.validation.tables.sharpenings)],
+    ['client GUID', { ...legacyBackup, data: { ...legacyBackup.data, clients: [
+      { ...legacyBackup.data.clients[0], guid: 'same' },
+      { ...legacyBackup.data.clients[0], id: 43, guid: 'same', deletedAt: date },
+    ] } }, ru.backup.validation.duplicateGuid(ru.backup.validation.tables.clients)],
+    ['sharpening GUID', { ...legacyBackup, data: { ...legacyBackup.data, sharpenings: [
+      { ...legacyBackup.data.sharpenings[0], guid: 'same' },
+      { ...legacyBackup.data.sharpenings[0], id: 18, guid: 'same', deletedAt: date },
+    ] } }, ru.backup.validation.duplicateGuid(ru.backup.validation.tables.sharpenings)],
+    ['meta key', { ...legacyBackup, data: { ...legacyBackup.data, meta: [
+      { key: 'seedVersion', value: 1 }, { key: 'seedVersion', value: 2 },
+    ] } }, ru.backup.validation.duplicateMeta],
+  ])('rejects duplicate %s before offering write actions', async (_label, invalid, reason) => {
+    const client = { id: 42, name: 'Original client', isSelf: false, createdAt: date }
+    const row = { id: 17, clientId: client.id, knifeBrand: 'Original knife', status: 'done', receivedAt: date }
+    await restoreBackup(db, parseBackup(JSON.stringify({ ...legacyBackup, data: {
+      ...legacyBackup.data, clients: [client], sharpenings: [
+        { ...row, photosBefore: ['data:image/jpeg;base64,AAAA', 'data:image/jpeg;base64,BBBB'] },
+        { ...row, id: 18, deletedAt: date, photosAfter: ['data:image/jpeg;base64,CCCC'] },
+      ], meta: [{ key: 'seedVersion', value: 17 }],
+    } })))
+    const before = (await exportBackup(db)).data
+    await renderImportScreen()
+    await importText(JSON.stringify(invalid))
+    expect(document.body.textContent).toContain(reason)
+    expect(document.body.textContent).toContain(ru.backup.validation.unchanged)
+    const writeLabels = [ru.backup.replaceAll, ru.backup.merge, ru.recovery.replace]
+    const buttons = [...host.querySelectorAll('button')].map(btn => btn.textContent)
+    for (const label of writeLabels) expect(buttons).not.toContain(label)
+    expect((await exportBackup(db)).data).toEqual(before)
+  })
+
+  it.each([1, 2])('restores JSON v%i with typed dates, original text and ordered photos', async version => {
+    const text = '2026-01-01T00:00:00Z'
+    const client = {
+      ...legacyBackup.data.clients[0], name: text,
+      ...(version === 2 ? { guid: 'client', updatedAt: date } : {}),
+    }
+    const row = {
+      ...legacyBackup.data.sharpenings[0], knifeBrand: text, comment: text, status: 'done', doneAt: date,
+      photosBefore: ['data:image/jpeg;base64,AAAA', 'data:image/jpeg;base64,BBBB'],
+      photosAfter: ['data:image/jpeg;base64,CCCC', 'data:image/jpeg;base64,DDDD'],
+      ...(version === 2 ? { guid: 'sharpening', deletedAt: date } : {}),
+    }
+    await renderImportScreen()
+    await importText(JSON.stringify({ ...legacyBackup, version, data: {
+      ...legacyBackup.data, clients: [client], sharpenings: [row],
+      stones: [{ brand: text, isCustom: true, updatedAt: date }, { id: 1, brand: 'Explicit ID', isCustom: true }],
+      ...(version === 2 ? { meta: [{ key: 'seedVersion', value: 17 }] } : {}),
+    } }))
+    if (screen === 'regular') {
+      await click(button(ru.backup.replaceAll))
+      await click(button(ru.backup.replaceAll, replaceDialog()))
+    } else {
+      await waitFor(() => expect(host.querySelector('input[type=checkbox]')).not.toBeNull())
+      await click(host.querySelector<HTMLInputElement>('input[type=checkbox]')!)
+      await click(button(ru.recovery.replace))
+      await waitFor(() => expect(host.textContent).toContain(ru.recovery.done))
+    }
+    const restoredDate = new Date(date)
+    await waitFor(() => expect(host.textContent).not.toContain(ru.backup.replaceAll))
+    const result = (await exportBackup(db)).data
+    expect(result.clients).toEqual([{ ...client, guid: client.guid ?? expect.any(String), createdAt: restoredDate,
+      ...(version === 2 ? { updatedAt: restoredDate } : {}) }])
+    expect(result.sharpenings).toEqual([{ ...row, guid: row.guid ?? expect.any(String), receivedAt: restoredDate,
+      doneAt: restoredDate, ...(version === 2 ? { deletedAt: restoredDate } : {}) }])
+    expect(result.stones).toEqual([
+      { id: 1, brand: 'Explicit ID', isCustom: true },
+      { id: 2, brand: text, isCustom: true, updatedAt: restoredDate },
+    ])
+    expect(result.meta).toEqual(version === 2 ? [{ key: 'seedVersion', value: 17 }] : [])
+  })
+})
+
 describe('backup screen', () => {
+  beforeEach(() => {
+    mockOPFS()
+  })
+
+  it.each(['replace', 'merge'] as const)('blocks %s when OPFS is unavailable and ignores repeated clicks during preparation', async mode => {
+    await db.meta.put({ key: 'test', value: true })
+    await renderAt('/backup')
+    await importText(JSON.stringify(legacyBackup))
+    let rejectDirectory!: (error: Error) => void
+    const getDirectory = vi.spyOn(navigator.storage, 'getDirectory').mockImplementationOnce(() =>
+      new Promise((_resolve, reject) => { rejectDirectory = reject }))
+    if (mode === 'replace') await click(button(ru.backup.replaceAll))
+    const apply = mode === 'replace' ? button(ru.backup.replaceAll, replaceDialog()) : button(ru.backup.merge)
+    await act(async () => { apply.click(); apply.click() })
+    await waitFor(() => expect(rejectDirectory).toBeTypeOf('function'))
+    expect(host.textContent).toContain(ru.backup.preparingRecoveryPoint)
+    expect(button(ru.backup.merge).disabled).toBe(true)
+    expect(button(ru.backup.replaceAll).disabled).toBe(true)
+    expect(getDirectory).toHaveBeenCalledTimes(1)
+    await act(async () => rejectDirectory(new DOMException('Denied', 'SecurityError')))
+    expect(host.textContent).toContain(ru.backup.recoveryPointErrors.unavailable)
+    expect(button(ru.backup.saveBackupJson).disabled).toBe(false)
+    expect(await db.clients.count()).toBe(0)
+    expect(await db.meta.get('test')).toEqual({ key: 'test', value: true })
+    expect(button(ru.backup.merge).disabled).toBe(false)
+  })
+
   it.each([199, 200, 201, 250, 500, 1024])('accepts a reported file size of %i MiB for preview', async size => {
     await renderAt('/backup')
     await importText(JSON.stringify(legacyBackup), size * 1024 ** 2)
@@ -148,20 +264,34 @@ describe('backup screen', () => {
     expect(await db.sharpenings.get(17)).toMatchObject({ clientId: 42, receivedAt: new Date(date) })
   })
 
-  it('allows the same backup to be merged again after closing the results', async () => {
+  it('merges a legacy backup with free IDs and blocks a second merge in its preview', async () => {
     await renderAt('/backup')
-    for (let attempt = 0; attempt < 2; attempt++) {
-      await importText(JSON.stringify(legacyBackup))
-      const merge = button(ru.backup.merge)
-      expect(merge.disabled).toBe(false)
-      await click(merge)
-      await waitFor(() => expect(host.textContent).toContain(ru.backup.mergeDone))
-      await click(button(ru.backup.close))
-    }
-
+    await importText(JSON.stringify(legacyBackup))
+    await click(button(ru.backup.merge))
+    await waitFor(() => expect(host.textContent).toContain(ru.backup.mergeDone))
+    await click(button(ru.backup.close))
+    await importText(JSON.stringify(legacyBackup))
+    expect(button(ru.backup.merge).disabled).toBe(true)
+    expect(host.querySelector('[role=alert]')?.textContent).toBe(ru.backup.mergeBlocked.legacyIdCollision)
+    expect(button(ru.backup.replaceAll).disabled).toBe(false)
     expect(await db.clients.count()).toBe(1)
-    expect(await db.sharpenings.toArray()).toMatchObject([{ id: 17, clientId: 42 }])
-    expect(await db.sharpenings.count()).toBe(1)
+    expect(await db.clients.get(42)).toMatchObject({ guid: expect.any(String) })
+    expect(await db.sharpenings.toArray()).toMatchObject([{ id: 17, clientId: 42, guid: expect.any(String) }])
+    await click(button(ru.common.cancel))
+    expect(button(ru.backup.chooseFile).disabled).toBe(false)
+  })
+
+  it('shows a conflict when an ID becomes occupied after preview', async () => {
+    await renderAt('/backup')
+    await importText(JSON.stringify(legacyBackup))
+    expect(button(ru.backup.merge).disabled).toBe(false)
+    const intervening = { id: 42, name: 'Created after preview', isSelf: false, createdAt: new Date(date) }
+    await db.clients.add(intervening)
+    await click(button(ru.backup.merge))
+    await waitFor(() => expect(host.textContent).toContain(ru.backup.mergeBlocked.legacyIdCollision))
+    expect(button(ru.backup.merge).disabled).toBe(true)
+    expect(await db.clients.toArray()).toEqual([intervening])
+    expect(await db.sharpenings.count()).toBe(0)
   })
 
   it.each(['file', 'browser'] as const)('requires consent to omit an unlinked sharpening from a %s backup', async source => {
@@ -170,29 +300,17 @@ describe('backup screen', () => {
     const backup = { ...legacyBackup, data: { ...legacyBackup.data, sharpenings: [...legacyBackup.data.sharpenings, unlinked] } }
     const json = JSON.stringify(backup)
     if (source === 'browser') {
-      const lastModified = Date.parse(date)
-      const size = new TextEncoder().encode(json).length
-      const stamp = JSON.stringify({ size, lastModified, generation: 1 })
-      vi.stubGlobal('navigator', {
-        ...navigator,
-        storage: { getDirectory: async () => ({
-          getDirectoryHandle: async (directory: string) => {
-            if (directory !== 'apptochite-auto-separated-photos') throw new DOMException('Missing', 'NotFoundError')
-            return {
-              name: directory,
-              getFileHandle: async (name: string) => {
-                if (name === 'apptochite-auto-alt.json.commit') {
-                  return { getFile: async () => ({ size: stamp.length, text: async () => stamp }) }
-                }
-                if (name === 'apptochite-auto-alt.json') {
-                  return { getFile: async () => ({ size, lastModified, text: async () => json }) }
-                }
-                throw new DOMException('Missing', 'NotFoundError')
-              },
-            }
-          },
-        }) },
-      })
+      const root = mockOPFS()
+      const directory = await root.getDirectoryHandle('apptochite-auto-separated-photos', { create: true })
+      const handle = await directory.getFileHandle('apptochite-auto-alt.json', { create: true })
+      const writer = await handle.createWritable()
+      await writer.write(json)
+      await writer.close()
+      const { size, lastModified } = await handle.getFile()
+      const marker = await directory.getFileHandle('apptochite-auto-alt.json.commit', { create: true })
+      const markerWriter = await marker.createWritable()
+      await markerWriter.write(JSON.stringify({ size, lastModified, generation: 1 }))
+      await markerWriter.close()
     }
     const router = await renderAt('/backup')
     if (source === 'file') {
@@ -201,7 +319,7 @@ describe('backup screen', () => {
       await waitFor(() => expect(host.textContent).toContain(ru.backup.copyBrowser))
       await click(button(ru.backup.copyRestoreBtn))
     }
-    expect(host.textContent).toContain(ru.backup.unlinkedSummary(1))
+    await waitFor(() => expect(host.textContent).toContain(ru.backup.unlinkedSummary(1)))
     expect(host.textContent).toContain(ru.backup.unlinkedEntry(unlinked.knifeBrand, unlinked.clientId))
     expect(button(ru.backup.merge).disabled).toBe(true)
     expect(button(ru.backup.replaceAll).disabled).toBe(true)

@@ -5,8 +5,8 @@
 // папкой Документы/AppTochite — но на Android 11+ scoped storage запрещает прямую
 // запись туда, и «Сохранить» падал с «нет доступа к папке». Теперь пользователь
 // сам выбирает папку системным пикером (нативный SafFolder-плагин), а мы держим
-// persistable-доступ к её tree Uri. Политика — как у облака/веб-папки: дневной
-// гейт + сигнатура (раз в сутки и только при изменении данных). Ротация:
+// persistable-доступ к её tree Uri. Автобэкап проверяет содержимое снимка.
+// Ротация:
 // текущий → -prev. Пикер и первый бэкап под жестом, авто-запись потом без жеста.
 //
 // Плагин зовётся только из веток `import.meta.env.MODE === 'capacitor'` → в
@@ -20,14 +20,12 @@ import type { AppTochiteDB } from '../db/instance'
 import { track } from '../services/analytics'
 import { uuid } from './uuid'
 import {
-  exportBackup,
-  isValidBackup,
-  dataSignature,
+  getExternalBackupSnapshot,
   localDayStr,
-  updateLastBackupAt,
-  reviveDates,
+  withExternalBackupLock,
   type BackupFile,
 } from './backup'
+import { BackupValidationError, parseBackup } from './backupImport'
 
 const FILE = 'apptochite-auto.json'
 const FILE_PREV = 'apptochite-auto-prev.json'
@@ -37,6 +35,7 @@ const URI_KEY = 'nativeFolderUri'
 const NAME_KEY = 'nativeFolderName'
 const LAST_AT_KEY = 'nativeFolderLastAt'
 const LAST_SIG_KEY = 'nativeFolderLastSig'
+const LAST_URI_KEY = 'nativeFolderLastUri'
 const SKIP_MARK_KEY = 'nativeFolderSkipMark'
 
 // Авто-бэкап тихо выходит на нескольких условиях (не включён, нет доступа,
@@ -118,50 +117,48 @@ export async function getNativeFolderMeta(database: AppTochiteDB = defaultDb): P
   return { lastAt, size, folderName }
 }
 
-let pendingFolderWrite = Promise.resolve()
-
-function writeBackupFile(database: AppTochiteDB, backup: BackupFile, uri: string): Promise<void> {
-  const write = pendingFolderWrite.then(() => publishBackup(database, backup, uri))
-  pendingFolderWrite = write.catch(() => {})
-  return write
-}
-
-async function publishBackup(database: AppTochiteDB, backup: BackupFile, uri: string): Promise<void> {
-  // Защита от перезаписи пустой базой (клиент «Я» всегда есть).
-  if (!isValidBackup(backup) || backup.data.clients.length === 0) {
-    throw new Error('native folder backup aborted: DB appears empty')
-  }
-  const cache = { path: `saf-backup-${uuid()}.json`, directory: Directory.Cache, encoding: Encoding.UTF8 }
-  const json = JSON.stringify(backup)
-  const chunkSize = 256 * 1024
-  try {
-    for (let start = 0; start < json.length;) {
-      let end = Math.min(start + chunkSize, json.length)
-      const last = json.charCodeAt(end - 1)
-      // Не разрезаем суррогатную пару на границе независимых преобразований в UTF-8.
-      if (end < json.length && last >= 0xd800 && last <= 0xdbff) end--
-      const options = { ...cache, data: json.slice(start, end) }
-      if (start === 0) await Filesystem.writeFile(options)
-      else await Filesystem.appendFile(options)
-      start = end
+function writeBackupFile(database: AppTochiteDB, uri: string, automatic = false) {
+  return withExternalBackupLock(database, 'saf', async () => {
+    if (automatic && await getFolderUri(database) !== uri) return 'no_uri'
+    const sameFolder = automatic && (await database.settings.get(LAST_URI_KEY))?.value === uri
+    const snapshot = await getExternalBackupSnapshot(database, sameFolder ? LAST_SIG_KEY : undefined)
+    if (snapshot === undefined) return 'unchanged'
+    if (!snapshot) {
+      if (automatic) return 'empty'
+      throw new Error('native folder backup aborted: DB appears empty')
     }
-    await SafFolder.publishBackup({ treeUri: uri, cacheName: cache.path })
-  } finally {
-    await Filesystem.deleteFile(cache).catch(() => {})
-  }
-  await database.settings.bulkPut([
-    { key: LAST_AT_KEY, value: new Date().toISOString() },
-    { key: LAST_SIG_KEY, value: dataSignature(backup.data) },
-  ])
-  await database.settings.delete(SKIP_MARK_KEY).catch(() => {})
-  await updateLastBackupAt(database)
+
+    const cache = { path: `saf-backup-${uuid()}.json`, directory: Directory.Cache, encoding: Encoding.UTF8 }
+    const decoder = new TextDecoder()
+    const chunkSize = 256 * 1024
+    try {
+      for (let start = 0; start < snapshot.file.size; start += chunkSize) {
+        const end = Math.min(start + chunkSize, snapshot.file.size)
+        const bytes = await snapshot.file.slice(start, end).arrayBuffer()
+        const data = decoder.decode(bytes, { stream: end < snapshot.file.size })
+        if (start === 0) await Filesystem.writeFile({ ...cache, data })
+        else await Filesystem.appendFile({ ...cache, data })
+      }
+      await SafFolder.publishBackup({ treeUri: uri, cacheName: cache.path })
+    } finally {
+      await Filesystem.deleteFile(cache).catch(() => {})
+    }
+    const savedAt = new Date().toISOString()
+    await database.transaction('rw', database.settings, () => database.settings.bulkPut([
+      { key: LAST_AT_KEY, value: savedAt },
+      { key: LAST_SIG_KEY, value: snapshot.signature },
+      { key: LAST_URI_KEY, value: uri },
+      { key: 'lastBackupAt', value: savedAt },
+    ]))
+    await database.settings.delete(SKIP_MARK_KEY).catch(() => {})
+  })
 }
 
 async function storeFolder(database: AppTochiteDB, uri: string, name: string): Promise<void> {
-  await database.settings.bulkPut([
+  await withExternalBackupLock(database, 'saf', () => database.settings.bulkPut([
     { key: URI_KEY, value: uri },
     { key: NAME_KEY, value: name },
-  ])
+  ]))
 }
 
 // Включение под жестом: системный пикер папки + первый бэкап + флаг.
@@ -186,7 +183,7 @@ export async function enableNativeFolderBackup(database: AppTochiteDB = defaultD
   }
   try {
     await storeFolder(database, picked.uri, picked.name)
-    await writeBackupFile(database, await exportBackup(database), picked.uri)
+    await writeBackupFile(database, picked.uri)
     await database.settings.put({ key: ENABLED_KEY, value: true })
     await SafFolder.clearPendingFolder().catch(() => {})
     track('nfb_pick_result', { outcome: 'ok' }).catch(() => {})
@@ -236,7 +233,7 @@ export async function reconcilePickedFolder(database: AppTochiteDB = defaultDb):
   }
   try {
     await storeFolder(database, pending.uri, pending.name ?? '')
-    await writeBackupFile(database, await exportBackup(database), pending.uri)
+    await writeBackupFile(database, pending.uri)
     await database.settings.put({ key: ENABLED_KEY, value: true })
     await SafFolder.clearPendingFolder().catch(() => {})
     // Прямое подтверждение гипотезы «процесс убили во время пикера»: это событие
@@ -250,7 +247,7 @@ export async function reconcilePickedFolder(database: AppTochiteDB = defaultDb):
   }
 }
 
-// Ручное «Сохранить сейчас» — в обход дневного гейта. Если доступ к папке
+// Ручное «Сохранить сейчас» всегда записывает свежий снимок. Если доступ к папке
 // утрачен (папку удалили/перемонтировали SD-карту) — под тем же жестом просим
 // выбрать её заново системным пикером.
 export async function saveNativeFolderBackupNow(database: AppTochiteDB = defaultDb): Promise<NativeFolderResult> {
@@ -267,7 +264,7 @@ export async function saveNativeFolderBackupNow(database: AppTochiteDB = default
     }
   }
   try {
-    await writeBackupFile(database, await exportBackup(database), uri)
+    await writeBackupFile(database, uri)
     await SafFolder.clearPendingFolder().catch(() => {})
     return { status: 'ok' }
   } catch (e) {
@@ -278,34 +275,31 @@ export async function saveNativeFolderBackupNow(database: AppTochiteDB = default
 }
 
 // Предыдущая копия доступна при прерывании записи текущей у SAF-провайдера.
-export async function readNativeFolderBackup(database: AppTochiteDB = defaultDb): Promise<BackupFile | null> {
+export async function readNativeFolderBackup(database: AppTochiteDB = defaultDb, reportInvalid = false): Promise<BackupFile | null> {
   const uri = await getFolderUri(database)
   if (!uri) return null
+  let invalid: BackupValidationError | undefined
   for (const name of [FILE, FILE_PREV]) {
     const cache = { path: `saf-backup-${uuid()}.json`, directory: Directory.Cache }
     try {
       const staged = await SafFolder.stageBackupForRead({ treeUri: uri, name, cacheName: cache.path })
       const response = await fetch(Capacitor.convertFileSrc(staged.uri), { cache: 'no-store' })
       if (!response.ok) continue
-      const backup: unknown = JSON.parse(await response.text(), reviveDates)
-      if (isValidBackup(backup)) return backup
-    } catch { /* Проверяем предыдущую копию. */ }
+      return parseBackup(await response.text(), true)
+    } catch (error) {
+      if (error instanceof BackupValidationError) {
+        if (reportInvalid && error.ambiguous) throw error
+        invalid ??= error
+      }
+    }
     finally {
       await Filesystem.deleteFile(cache).catch(() => {})
     }
   }
+  if (reportInvalid && invalid) throw invalid
   return null
 }
 
-// Авто-бэкап (без жеста): только если включён, доступ жив и данные изменились.
-//
-// Гейт на запись — СИГНАТУРА данных, а не календарный день. Раньше был дневной
-// гейт (раз в сутки), но он терял правки того же дня: если первая проверка дня
-// прошла на неизменных данных, добавленное позже до завтра в папку не попадало
-// («добавил сегодня — авто не сохранило»). Дневной гейт заводили ради экономии
-// тяжёлого exportBackup, но экономии не было: exportBackup всё равно выполняется
-// на каждом фокусе в performOPFSBackup. Поэтому пишем при любом изменении данных;
-// сигнатура (count+maxUpdatedAt+idSum) не даёт переписывать одно и то же.
 export async function performNativeFolderBackup(database: AppTochiteDB = defaultDb): Promise<void> {
   // isNativeFolderEnabled разложен на два условия, чтобы отличить в телеметрии
   // «выключено» от «включено, но папка потеряна».
@@ -320,15 +314,8 @@ export async function performNativeFolderBackup(database: AppTochiteDB = default
     const access = await SafFolder.checkAccess({ treeUri: uri })
     if (!access.granted) return trackSkip(database, 'no_access')
 
-    const backup = await exportBackup(database)
-    if (!isValidBackup(backup) || backup.data.clients.length === 0) {
-      return trackSkip(database, 'empty')
-    }
-    const sig = await database.settings.get(LAST_SIG_KEY)
-    if (dataSignature(backup.data) === sig?.value) {
-      return trackSkip(database, 'unchanged') // ничего не изменилось
-    }
-    await writeBackupFile(database, backup, uri)
+    const reason = await writeBackupFile(database, uri, true)
+    if (reason) await trackSkip(database, reason)
   } catch (e) {
     track('nfb_auto_error', { detail: errDetail(e) }).catch(() => {})
   }
