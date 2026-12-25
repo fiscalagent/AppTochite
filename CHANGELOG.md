@@ -1,3 +1,10 @@
+## [3.0.2](https://github.com/fiscalagent/AppTochite/compare/v3.0.1...v3.0.2) (2026-12-25)
+
+
+### fix
+
+* **backup:** защитить импорт и внешние резервные копии ([](https://github.com/fiscalagent/AppTochite/commit/9c5a38260475c00a9286a8b9441cb167d80e55dd))
+
 ## [3.0.1](https://github.com/fiscalagent/AppTochite/compare/v3.0.0...v3.0.1) (2026-12-24)
 
 
