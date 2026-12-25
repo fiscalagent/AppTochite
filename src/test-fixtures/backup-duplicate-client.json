@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "exportedAt": "2026-01-01T00:00:00Z",
+  "data": {
+    "clients": [
+      { "id": 42, "name": "First imported client", "createdAt": "2026-01-01T00:00:00Z", "isSelf": false },
+      { "id": 42, "name": "Second imported client", "createdAt": "2026-01-01T00:00:00Z", "isSelf": false }
+    ],
+    "sharpenings": [
+      { "id": 17, "clientId": 42, "knifeBrand": "Imported knife", "receivedAt": "2026-01-01T00:00:00Z", "status": "accepted" }
+    ],
+    "stones": [],
+    "steels": [],
+    "knives": []
+  }
+}

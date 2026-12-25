@@ -1,5 +1,5 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
-import { AppTochiteDB } from './db'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
+import { AppTochiteDB, type Client, type Sharpening, type Stone } from './db'
 import { seedDatabaseWith } from './seed'
 
 function makeDB(): AppTochiteDB {
@@ -97,6 +97,116 @@ describe('Первый запуск (чистая установка)', () => {
     expect(await db.steels.count()).toBe(0)
     expect(await db.knives.count()).toBe(0)
     expect(await db.meta.count()).toBe(0)
+  })
+})
+
+describe('Seed из двух соединений с одной IndexedDB', () => {
+  let db: AppTochiteDB
+  let secondConnection: AppTochiteDB
+  let reference: AppTochiteDB
+
+  beforeEach(async () => {
+    db = makeDB()
+    secondConnection = new AppTochiteDB(db.name)
+    reference = makeDB()
+    await db.open()
+    await Promise.all([secondConnection.open(), reference.open()])
+  })
+
+  afterEach(async () => {
+    secondConnection.close()
+    db.close()
+    reference.close()
+    await Promise.all([db.delete(), reference.delete()])
+  })
+
+  async function readSeedState(database: AppTochiteDB) {
+    const [stones, steels, knives, meta] = await Promise.all([
+      database.stones.toArray(),
+      database.steels.toArray(),
+      database.knives.toArray(),
+      database.meta.toArray(),
+    ])
+    return { stones, steels, knives, meta }
+  }
+
+  it('при одновременном первом запуске создаёт одного клиента «Я» и те же справочники, что один запуск', async () => {
+    await seedDatabaseWith(reference)
+    await Promise.all([seedDatabaseWith(db), seedDatabaseWith(secondConnection)])
+
+    expect(await db.clients.filter(client => client.isSelf).count()).toBe(1)
+    expect(await db.steels.count()).toBe(await reference.steels.count())
+    expect(await db.knives.count()).toBe(await reference.knives.count())
+    expect(await readSeedState(db)).toEqual(await readSeedState(reference))
+  })
+
+  it('продолжает частично выполненный seed один раз и сохраняет пользовательские записи', async () => {
+    const date = new Date('2026-01-10')
+    const client = {
+      id: 8, guid: 'test-self', name: 'Мастер', isSelf: true,
+      createdAt: date, updatedAt: date, phone: '+70000000000', company: 'Мастерская',
+    } satisfies Client
+    const sharpening = {
+      id: 3, guid: 'test-sharpening', clientId: client.id, knifeBrand: 'Тестовый нож',
+      status: 'done', receivedAt: date, doneAt: date,
+    } satisfies Sharpening
+    const stone = {
+      id: 4, brand: 'TSPROF Alpha', type: 'galvanic', category: 'galvanic',
+      description: 'Пользовательская запись', isCustom: true,
+    } satisfies Stone
+    const steel = { id: 5, name: 'Пользовательская сталь', isCustom: true }
+    const knife = { id: 6, brand: 'Тестовый нож', isCustom: true }
+    for (const database of [db, reference]) {
+      await database.clients.add(client)
+      await database.sharpenings.add(sharpening)
+      await database.stones.bulkAdd([stone, { brand: 'King KW-65', type: 'ao', isCustom: false }])
+      await database.steels.bulkAdd([steel, { name: 'VG-10', isCustom: false }])
+      await database.knives.add(knife)
+      await database.meta.put({ key: 'seedVersion', value: 1 })
+    }
+
+    await seedDatabaseWith(reference)
+    await Promise.all([seedDatabaseWith(db), seedDatabaseWith(secondConnection)])
+
+    expect(await db.clients.toArray()).toEqual([client])
+    expect(await db.sharpenings.toArray()).toEqual([sharpening])
+    expect(await db.steels.count()).toBe(await reference.steels.count())
+    expect(await db.knives.count()).toBe(await reference.knives.count())
+    expect(await db.stones.get(stone.id)).toEqual(stone)
+    expect(await db.steels.get(steel.id)).toEqual(steel)
+    expect(await db.knives.get(knife.id)).toEqual(knife)
+    expect(await readSeedState(db)).toEqual(await readSeedState(reference))
+  })
+
+  it('откатывает прерванный шаг вместе с записью версии и продолжает из второго соединения', async () => {
+    let firstStepState: Awaited<ReturnType<typeof readSeedState>> | undefined
+    const put = db.meta.put.bind(db.meta)
+    const failSecondStep = vi.spyOn(db.meta, 'put').mockImplementation((entry, id) => put(entry, id).then(async (key) => {
+      if (entry.key === 'seedVersion' && entry.value === 1) {
+        firstStepState = await readSeedState(db)
+      }
+      if (entry.key === 'seedVersion' && entry.value === 2) {
+        throw new Error('Тестовое прерывание seed')
+      }
+      return key
+    }))
+    try {
+      await expect(seedDatabaseWith(db)).rejects.toThrow('Тестовое прерывание seed')
+    } finally {
+      failSecondStep.mockRestore()
+    }
+
+    expect((await secondConnection.meta.get('seedVersion'))?.value).toBe(1)
+    expect(await readSeedState(secondConnection)).toEqual(firstStepState)
+    const clients = await secondConnection.clients.toArray()
+    expect(clients).toHaveLength(1)
+    db.close()
+
+    await seedDatabaseWith(reference)
+    await seedDatabaseWith(secondConnection)
+
+    expect(await secondConnection.clients.toArray()).toEqual(clients)
+    expect(await readSeedState(secondConnection)).toEqual(await readSeedState(reference))
   })
 })
 

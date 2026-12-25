@@ -109,4 +109,64 @@ describe('performCloudBackup — гейт по сигнатуре данных',
     expect(countUploadAttempts(fetchSpy)).toBe(2)
     expect(await getCloudLastAt(db)).toBeInstanceOf(Date)
   })
+
+  it.each(['rotation', 'write'])('preserves the confirmed snapshot after failed %s', async phase => {
+    const device = '0123abcd'
+    await db.settings.put({ key: 'cloudDeviceId', value: device })
+    const files = new Map<string, { created: string; body: string }>(Array.from({ length: 7 }, (_, index) => {
+      const day = String(index + 1).padStart(2, '0')
+      return [`backup-${device}-2020-01-${day}.json`, {
+        created: `2020-01-${day}T00:00:00Z`,
+        body: 'synthetic older snapshot',
+      }] as const
+    }))
+    let path = ''
+    let fail = false
+    const upload = 'https://upload.test/backup'
+    const fetchSpy = vi.fn(async (url: string, init?: RequestInit) => {
+      const resource = new URL(url).searchParams.get('path')?.replace('app:/', '') ?? ''
+      if (init?.method === 'DELETE') {
+        if (fail && phase === 'rotation') return new Response(null, { status: 500 })
+        files.delete(resource)
+        return new Response(null, { status: 204 })
+      }
+      if (url.includes('/resources/upload')) {
+        path = resource
+        return Response.json({ href: upload })
+      }
+      if (url === upload) {
+        if (fail && phase === 'write') return new Response(null, { status: 503 })
+        files.set(path, { created: new Date().toISOString(), body: await (init?.body as Blob).text() })
+        return new Response(null, { status: 201 })
+      }
+      return Response.json({ _embedded: { items: [...files].map(([name, file]) => ({
+        name, created: file.created, size: file.body.length, type: 'file', file: upload,
+      })) } })
+    })
+    vi.stubGlobal('fetch', fetchSpy)
+    await performCloudBackup(db)
+    const confirmed = files.get(path)
+    expect(confirmed).toBeDefined()
+    const marks = ['yandexLastBackupAt', 'yandexLastBackupSig']
+    const saved = await db.settings.bulkGet(marks)
+    // Уже подтверждённая внутридневная копия и лишний старый файл.
+    files.set(`backup-${device}-2019-01-01.json`, { created: '2019-01-01T00:00:00Z', body: 'extra' })
+    await db.meta.put({ key: 'changed', value: 'yes' })
+    fail = true
+    const uploadsBefore = countUploadAttempts(fetchSpy)
+    if (phase === 'rotation') {
+      await expect(performCloudBackup(db)).rejects.toMatchObject({ status: 500 })
+      expect(countUploadAttempts(fetchSpy)).toBe(uploadsBefore)
+    } else {
+      await performCloudBackup(db)
+      expect(countUploadAttempts(fetchSpy)).toBe(uploadsBefore + 1)
+    }
+    expect(files.get(path)).toEqual(confirmed)
+    expect(await db.settings.bulkGet(marks)).toEqual(saved)
+
+    fail = false
+    await performCloudBackup(db)
+    expect(JSON.parse(files.get(path)!.body).data.meta).toEqual([{ key: 'changed', value: 'yes' }])
+    expect(files.size).toBe(7)
+  })
 })

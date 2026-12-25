@@ -3,7 +3,8 @@ import Dexie from 'dexie'
 import { Blob as NodeBlob } from 'node:buffer'
 import { AppTochiteDB, CURRENT_SCHEMA_VERSION } from './db'
 import { maybeCreatePreMigrationSnapshot, type PreMigrationSnapshot } from './preMigrationSnapshot'
-import { exportBackup, isValidBackup, performOPFSBackup, readOPFSBackup, restoreBackup, reviveDates } from '../utils/backup'
+import { exportBackup, performOPFSBackup, readOPFSBackup, restoreBackup } from '../utils/backup'
+import { parseBackup } from '../utils/backupImport'
 import { getCommittedOPFSFile, openOPFSBackupDirectory } from '../utils/opfsBackupFile'
 import { getSharpeningWithPhotos } from './sharpeningPhotos'
 
@@ -139,10 +140,9 @@ describe('maybeCreatePreMigrationSnapshot', () => {
     await maybeCreatePreMigrationSnapshot(dbName, CURRENT_SCHEMA_VERSION + 1)
 
     const [file] = root.files.values()
-    const backup: unknown = JSON.parse(file.content, reviveDates)
+    const backup = parseBackup(file.content)
     expect(backup).not.toHaveProperty('data.meta')
     expect(backup).not.toHaveProperty('data.settings')
-    if (!isValidBackup(backup)) throw new Error('Invalid snapshot')
     const restored = new AppTochiteDB(randomDbName(), 11)
     try {
       await restoreBackup(restored, backup)

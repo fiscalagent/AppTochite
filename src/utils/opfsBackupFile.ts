@@ -56,7 +56,7 @@ async function readStamp(root: FileSystemDirectoryHandle, name: string): Promise
   return null
 }
 
-async function* committedFiles(root: FileSystemDirectoryHandle) {
+async function* committedFiles(root: FileSystemDirectoryHandle, allowLegacy = true) {
   const slots = await Promise.all([LEGACY_SLOT, ALTERNATE_SLOT].map(async name => ({
     name,
     stamp: await readStamp(root, name),
@@ -71,7 +71,7 @@ async function* committedFiles(root: FileSystemDirectoryHandle) {
   }
   // До первого обновления старый файл не имеет указателя. Не выдаём за него
   // неподтверждённый слот после перехода на ротацию.
-  if (root.name !== SEPARATED_PHOTOS_DIRECTORY && slots.every(({ stamp }) => stamp === null)) {
+  if (allowLegacy && root.name !== SEPARATED_PHOTOS_DIRECTORY && slots.every(({ stamp }) => stamp === null)) {
     const file = await findFile(root, LEGACY_SLOT)
     if (file?.size) yield { file, name: LEGACY_SLOT, generation: 0 }
   }
@@ -82,11 +82,28 @@ export async function getCommittedOPFSFile(root: FileSystemDirectoryHandle): Pro
   return null
 }
 
-export async function* readCommittedOPFSFiles(root: FileSystemDirectoryHandle) {
-  for await (const { file } of committedFiles(root)) yield file
+export async function* readCommittedOPFSFiles(root: FileSystemDirectoryHandle, allowLegacy = true) {
+  for await (const { file } of committedFiles(root, allowLegacy)) yield file
 }
 
-export async function writeOPFSFile(root: FileSystemDirectoryHandle, name: string, contents: Blob) {
+export class OPFSVerificationError extends Error {}
+
+async function verifyOPFSContents(file: File, contents: Blob) {
+  const chunkSize = 1024 * 1024
+  for (let offset = 0; offset < file.size; offset += chunkSize) {
+    const end = offset + chunkSize
+    const [actual, expected] = await Promise.all([
+      file.slice(offset, end).arrayBuffer(),
+      contents.slice(offset, end).arrayBuffer(),
+    ])
+    const bytes = new Uint8Array(expected)
+    if (actual.byteLength !== bytes.length || new Uint8Array(actual).some((byte, i) => byte !== bytes[i])) {
+      throw new OPFSVerificationError('OPFS backup integrity check failed')
+    }
+  }
+}
+
+export async function writeOPFSFile(root: FileSystemDirectoryHandle, name: string, contents: Blob, verifyContents = false) {
   const handle = await root.getFileHandle(name, { create: true })
   const writable = await handle.createWritable()
   try {
@@ -96,17 +113,27 @@ export async function writeOPFSFile(root: FileSystemDirectoryHandle, name: strin
     try { await writable.abort() } catch { /* поток уже закрыт или прерван */ }
     throw error
   }
-  const file = await handle.getFile()
-  if (file.size !== contents.size) throw new Error('OPFS backup integrity check failed')
-  return { size: file.size, lastModified: file.lastModified }
+  try {
+    const file = await handle.getFile()
+    if (file.size !== contents.size) throw new OPFSVerificationError('OPFS backup integrity check failed')
+    if (verifyContents) await verifyOPFSContents(file, contents)
+    return { size: file.size, lastModified: file.lastModified }
+  } catch (error) {
+    if (verifyContents && !(error instanceof OPFSVerificationError)) {
+      throw new OPFSVerificationError('Could not read the OPFS backup', { cause: error })
+    }
+    throw error
+  }
 }
 
-// Слот объявляется текущим только после закрытия и проверки размера.
+// Слот объявляется текущим только после закрытия и проверки.
 // До публикации указателя текущий файл остаётся доступен, включая старые установки.
-export async function commitOPFSBackup(root: FileSystemDirectoryHandle, contents: Blob) {
+export async function commitOPFSBackup(
+  root: FileSystemDirectoryHandle, contents: Blob, { allowLegacy = true, verifyContents = false } = {},
+) {
   let currentName: string | undefined
   let generation = 1
-  for await (const current of committedFiles(root)) {
+  for await (const current of committedFiles(root, allowLegacy)) {
     currentName = current.name
     generation = current.generation + 1
     if (current.generation === 0) {
@@ -124,7 +151,14 @@ export async function commitOPFSBackup(root: FileSystemDirectoryHandle, contents
   } catch (error) {
     if (!(error instanceof DOMException) || error.name !== 'NotFoundError') throw error
   }
-  const stamp = await writeOPFSFile(root, name, contents)
-  await writeOPFSFile(root, name + '.commit', new Blob([JSON.stringify({ ...stamp, generation })]))
+  const stamp = await writeOPFSFile(root, name, contents, verifyContents)
+  try {
+    await writeOPFSFile(root, name + '.commit', new Blob([JSON.stringify({ ...stamp, generation })]), verifyContents)
+  } catch (error) {
+    if (verifyContents) {
+      try { await root.removeEntry(name + '.commit') } catch { /* Предыдущий слот сохранён. */ }
+    }
+    throw error
+  }
   return stamp
 }
