@@ -103,6 +103,48 @@ describe('merge and trash round trip', () => {
       sharpenings: [{ ...sharpening, updatedAt: snapshot.sharpenings[0].updatedAt }, otherSharpening],
     })
   })
+
+  it('skips an approved conflicting deletion and its sharpening batch while merging other records', async () => {
+    const sibling = { ...sharpening, id: 3, guid: 'sharpening-sibling' }
+    const incomingOtherClient = { ...otherClient, ...trash }
+    const base = { ...initial, sharpenings: [...initial.sharpenings, sibling] }
+    await restoreBackup(db, backup(base))
+    const incoming = backup({
+      ...incomingData,
+      clients: [{ ...incomingClient, id: 5 }, incomingOtherClient],
+      sharpenings: [
+        { ...sibling, clientId: 5, ...trash },
+        { ...otherSharpening, ...trash },
+      ],
+    })
+
+    await expect(mergeBackup(db, incoming)).rejects.toMatchObject({
+      reason: 'clientDeletionConflict', keepClientIds: [5], clients: [{ id: 1, name: client.name }],
+    })
+    await expectRoundTrip(base)
+    await expect(mergeBackup(db, incoming, undefined, [5])).resolves.toEqual({
+      added: 0, updated: 3, skipped: 2, keptClients: 1,
+    })
+    await expectRoundTrip({
+      ...base,
+      clients: [client, incomingOtherClient],
+      sharpenings: [sharpening, { ...otherSharpening, ...trash }, sibling],
+      steels: [{ ...base.steels[0], updatedAt: deleted }],
+      meta: [...incomingData.meta, ...base.meta!],
+    })
+  })
+
+  it('cannot keep a client who exists only as a deleted record in the incoming backup', async () => {
+    await restoreBackup(db, backup(initial))
+    const incoming = backup({
+      clients: [{ ...incomingClient, id: 3, guid: 'new-deleted-client' }],
+      sharpenings: [{ ...sharpening, id: 3, clientId: 3, guid: 'new-active-sharpening' }],
+    })
+    await expect(mergeBackup(db, incoming, undefined, [3])).rejects.toMatchObject({
+      reason: 'clientDeletionConflict', keepClientIds: [], clients: [{ id: 3, name: incomingClient.name }],
+    })
+    await expectRoundTrip(initial)
+  })
 })
 
 describe.each(['manual', 'automatic'] as const)('%s trash purge and round trip', mode => {

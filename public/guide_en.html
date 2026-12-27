@@ -606,7 +606,7 @@
           <li>
             <span class="sn">2</span>
             <span class="st">Check the preview (how many clients and sharpenings) and choose a mode:<br>
-              <strong>"Merge"</strong> adds new records and matches existing ones by their permanent identifiers (GUIDs). If a client or sharpening without a GUID has a record number already in use, the app blocks the entire merge. Choose a newer backup with GUIDs or cancel the import. If the backup moves a client to Trash while they still have active sharpenings on this device, the app stops the merge and keeps your current data.<br>
+              <strong>"Merge"</strong> adds new records and matches existing ones by their permanent identifiers (GUIDs). If a client or sharpening without a GUID has a record number already in use, the app blocks the entire merge. Choose a newer backup with GUIDs or cancel the import. If the backup moves an active client to Trash and they would still have active sharpenings after merging, the app explains why it paused. Select <strong>"Merge remaining records"</strong> to keep the client and any sharpenings deleted with them in the backup, then continue importing.<br>
               <strong>"Replace all"</strong> deletes the current data and restores it from the file. Replacement requires separate confirmation and a verified recovery point if the device already contains data. You can restore a valid older backup on a clean device.
               <br>If the preview shows sharpenings with no client, you can continue after agreeing to skip the listed records. They will remain in the original backup.
             </span>

@@ -40,9 +40,9 @@ async function findFile(root: FileSystemDirectoryHandle, name: string): Promise<
   }
 }
 
-async function readStamp(root: FileSystemDirectoryHandle, name: string): Promise<CommitStamp | null> {
+async function readStamp(root: FileSystemDirectoryHandle, name: string, onInvalid?: () => void): Promise<CommitStamp | null> {
   const file = await findFile(root, name + '.commit')
-  if (!file?.size) return null
+  if (!file) return null
   const json = await file.text()
   try {
     const stamp = JSON.parse(json) as Partial<CommitStamp> | null
@@ -53,6 +53,7 @@ async function readStamp(root: FileSystemDirectoryHandle, name: string): Promise
   } catch {
     // Прерванная запись указателя одного слота не затрагивает соседний.
   }
+  onInvalid?.()
   return null
 }
 
@@ -65,7 +66,7 @@ async function* committedFiles(
 ) {
   const slots = await Promise.all([LEGACY_SLOT, ALTERNATE_SLOT].map(async name => ({
     name,
-    stamp: await readStamp(root, name).catch(error => {
+    stamp: await readStamp(root, name, () => onSkipped?.('invalid')).catch(error => {
       if (!onSkipped) throw error
       onSkipped('unreadable')
       return null

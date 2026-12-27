@@ -135,7 +135,7 @@ describe('pre-import recovery point', () => {
     expect(await database.meta.get('test')).toEqual({ key: 'test', value: 2 })
   })
 
-  it.each(['json', 'read', 'text', 'stamp', 'duplicateId', 'duplicateGuid', 'links'] as const)(
+  it.each(['json', 'read', 'text', 'stamp', 'brokenStamp', 'emptyStamp', 'duplicateId', 'duplicateGuid', 'links'] as const)(
     'opens the previous point after a %s failure without modifying OPFS or the database', async failure => {
       const root = mockOPFS()
       const clock = vi.spyOn(Date, 'now').mockReturnValue(savedAt.getTime())
@@ -167,6 +167,12 @@ describe('pre-import recovery point', () => {
       if (failure === 'stamp') {
         const writer = await slot.createWritable()
         await writer.write('modified after confirmation')
+        await writer.close()
+      }
+      if (failure === 'brokenStamp' || failure === 'emptyStamp') {
+        const pointer = directory.files.get('apptochite-auto.json.commit')!
+        const writer = await pointer.createWritable()
+        await writer.write(failure === 'brokenStamp' ? '{broken' : '')
         await writer.close()
       }
       clock.mockRestore()

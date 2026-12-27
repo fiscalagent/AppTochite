@@ -1,3 +1,10 @@
+# [3.1.0](https://github.com/fiscalagent/AppTochite/compare/v3.0.3...v3.1.0) (2026-12-27)
+
+
+### feat
+
+* улучшить резервные копии, восстановление и объединение данных ([](https://github.com/fiscalagent/AppTochite/commit/c8b483bae042ed176c5a72584e22df4cf9e00ee5))
+
 ## [3.0.3](https://github.com/fiscalagent/AppTochite/compare/v3.0.2...v3.0.3) (2026-12-27)
 
 

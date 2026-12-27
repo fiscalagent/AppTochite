@@ -871,6 +871,7 @@ export interface MergeStats {
   added: number
   updated: number
   skipped: number
+  keptClients?: number
 }
 
 function newerInFile<T extends { id?: number; updatedAt?: Date }>(device: T, file: T): boolean {
@@ -955,12 +956,24 @@ async function mergeRefTable<T extends { id?: number; updatedAt?: Date }>(
   }
 }
 
+interface MergeConflictClient {
+  id: number
+  name: string
+}
+
 export class BackupMergeConflict extends Error {
   readonly reason: 'legacyIdCollision' | 'ambiguousSelf' | 'clientDeletionConflict'
+  readonly keepClientIds: readonly number[]
+  readonly clients: readonly MergeConflictClient[]
 
-  constructor(reason: BackupMergeConflict['reason']) {
+  constructor(
+    reason: BackupMergeConflict['reason'], keepClientIds: readonly number[] = [],
+    clients: readonly MergeConflictClient[] = [],
+  ) {
     super(reason)
     this.reason = reason
+    this.keepClientIds = keepClientIds
+    this.clients = clients
   }
 }
 
@@ -994,6 +1007,7 @@ export async function checkBackupMerge(database: AppTochiteDB, backup: BackupFil
 
 export async function mergeBackup(
   database: AppTochiteDB, input: BackupFile, checkCurrent?: () => Promise<void>,
+  keepClientIds: readonly number[] = [],
 ): Promise<MergeStats> {
   const backup = validateBackup(input)
   const stats: MergeStats = { added: 0, updated: 0, skipped: 0 }
@@ -1008,7 +1022,9 @@ export async function mergeBackup(
       // ── Клиенты ────────────────────────────────────────────────────────────
       // fileId → deviceId для всех клиентов из файла (нужно заточкам ниже).
       const clientIdMap = new Map<number, number>()
-      const deletedClientIds = new Set<number>()
+      const deletedClients = new Map<number, { fileId?: number; previousName?: string }>()
+      const approved = new Set(keepClientIds)
+      const skippedClientDeletions = new Map<number, { batchId?: string; client: MergeConflictClient }>()
       // Занимаем свободные входные ID до выдачи автоинкрементных ключей.
       const remappedClients: (Client & { id: number })[] = []
 
@@ -1025,12 +1041,25 @@ export async function mergeBackup(
         if (device?.id != null) {
           clientIdMap.set(fileClient.id, device.id)
           if (shouldTakeFileSoftDeletable(device, fileClient)) {
+            if (fileClient.deletedAt && !device.deletedAt && approved.has(fileClient.id)) {
+              skippedClientDeletions.set(fileClient.id, {
+                batchId: fileClient.deletedBatchId,
+                client: { id: device.id, name: device.name },
+              })
+              stats.skipped++
+              continue
+            }
             await database.clients.put({
               ...fileClient,
               id: device.id,
               guid: device.guid ?? fileClient.guid ?? uuid(),
             })
-            if (fileClient.deletedAt) deletedClientIds.add(device.id)
+            if (fileClient.deletedAt) {
+              deletedClients.set(device.id, {
+                fileId: device.deletedAt ? undefined : fileClient.id,
+                previousName: device.name,
+              })
+            }
             stats.updated++
           } else {
             stats.skipped++
@@ -1042,7 +1071,7 @@ export async function mergeBackup(
           } else {
             await database.clients.add(record)
             clientIdMap.set(fileClient.id, fileClient.id)
-            if (record.deletedAt) deletedClientIds.add(fileClient.id)
+            if (record.deletedAt) deletedClients.set(fileClient.id, {})
           }
           stats.added++
         }
@@ -1050,13 +1079,18 @@ export async function mergeBackup(
       for (const record of remappedClients) {
         const newId = Number(await database.clients.add({ ...record, id: undefined }))
         clientIdMap.set(record.id, newId)
-        if (record.deletedAt) deletedClientIds.add(newId)
+        if (record.deletedAt) deletedClients.set(newId, {})
       }
 
       // ── Заточки ────────────────────────────────────────────────────────────
       const remappedSharpenings: Sharpening[] = []
       for (const fileSh of backup.data.sharpenings) {
         if (fileSh.id == null) continue
+        const skippedBatch = skippedClientDeletions.get(fileSh.clientId)?.batchId
+        if (fileSh.deletedAt && skippedBatch && fileSh.deletedBatchId === skippedBatch) {
+          stats.skipped++
+          continue
+        }
         const mappedClientId = clientIdMap.get(fileSh.clientId)
         let device: Sharpening | undefined
         if (fileSh.guid) {
@@ -1109,14 +1143,26 @@ export async function mergeBackup(
       }
 
       // Check the final local links after GUID remapping and last-write-wins.
-      for (const id of deletedClientIds) {
+      const conflicts: MergeConflictClient[] = []
+      const keepIds = [...skippedClientDeletions.keys()]
+      let canKeepClients = true
+      for (const [id, { fileId, previousName }] of deletedClients) {
         const client = await database.clients.get(id)
         if (!client?.deletedAt) continue
         const active = await database.sharpenings.where('clientId').equals(id).and(row => !row.deletedAt).first()
-        if (active) {
-          throw new BackupMergeConflict('clientDeletionConflict')
-        }
+        if (!active) continue
+        conflicts.push({ id, name: previousName ?? client.name })
+        if (fileId === undefined) canKeepClients = false
+        else keepIds.push(fileId)
       }
+      if (conflicts.length) {
+        const clients = new Map(conflicts.map(client => [client.id, client]))
+        if (canKeepClients) {
+          for (const { client } of skippedClientDeletions.values()) clients.set(client.id, client)
+        }
+        throw new BackupMergeConflict('clientDeletionConflict', canKeepClients ? keepIds : [], [...clients.values()])
+      }
+      if (skippedClientDeletions.size) stats.keptClients = skippedClientDeletions.size
     }
   )
 

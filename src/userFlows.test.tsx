@@ -464,12 +464,18 @@ describe('backup screen', () => {
     expect(await db.sharpenings.count()).toBe(0)
   })
 
-  it('explains why merge stopped when the backup deletes a client with local sharpenings', async () => {
+  it('explains a conflicting client deletion and waits for permission to merge the remaining records', async () => {
     const input = {
       ...legacyBackup, version: 2, data: {
         ...legacyBackup.data,
-        clients: [{ ...legacyBackup.data.clients[0], guid: 'existing-client' }],
-        sharpenings: [{ ...legacyBackup.data.sharpenings[0], guid: 'local-sharpening' }],
+        clients: [
+          { ...legacyBackup.data.clients[0], guid: 'existing-client', name: 'Анна Соколова' },
+          { ...legacyBackup.data.clients[0], id: 43, guid: 'second-existing-client', name: 'Иван Орлов' },
+        ],
+        sharpenings: [
+          { ...legacyBackup.data.sharpenings[0], guid: 'local-sharpening' },
+          { ...legacyBackup.data.sharpenings[0], id: 18, clientId: 43, guid: 'second-local-sharpening' },
+        ],
       },
     }
     await restoreBackup(db, parseBackup(JSON.stringify(input)))
@@ -477,12 +483,27 @@ describe('backup screen', () => {
     await renderAt('/backup')
     await importText(JSON.stringify({ ...input, data: {
       ...input.data, sharpenings: [],
-      clients: [{ ...input.data.clients[0], deletedAt: date, updatedAt: date, deletedBatchId: 'remote-deletion' }],
+      clients: [
+        ...input.data.clients.map(client => ({
+          ...client, name: 'Старое имя', deletedAt: date, updatedAt: date, deletedBatchId: 'remote-deletion',
+        })),
+        { ...input.data.clients[0], id: 2, guid: 'new-client', name: 'New client' },
+      ],
     } }))
     await click(button(ru.backup.merge))
-    await waitFor(() => expect(host.querySelector('[role=alert]')?.textContent).toBe(ru.backup.mergeBlocked.clientDeletionConflict))
-    expect(button(ru.backup.merge).disabled).toBe(true)
+    await waitFor(() => expect(host.querySelector('[role=alert]')?.textContent).toContain(ru.backup.mergeBlocked.clientDeletionConflict))
+    const alert = host.querySelector('[role=alert]')!
+    expect(alert.textContent).toContain(ru.backup.conflictingClients(2))
+    expect([...alert.querySelectorAll('li')].map(row => row.textContent)).toEqual(['Анна Соколова', 'Иван Орлов'])
     expect((await exportBackup(db)).data).toEqual(before)
+    expect(host.textContent).toContain(ru.backup.mergeRemainingDescription)
+    await click(button(ru.backup.mergeRemaining))
+    await waitFor(() => expect(host.textContent).toContain(ru.backup.clientsKeptOnMerge))
+    const after = (await exportBackup(db)).data
+    expect(after.clients.find(row => row.guid === 'existing-client')).toEqual(before.clients[0])
+    expect(after.clients.find(row => row.guid === 'second-existing-client')).toEqual(before.clients[1])
+    expect(after.clients.find(row => row.guid === 'new-client')).toMatchObject({ name: 'New client' })
+    expect(after.sharpenings).toEqual(before.sharpenings)
   })
 
   it.each(['file', 'browser'] as const)('requires consent to omit an unlinked sharpening from a %s backup', async source => {

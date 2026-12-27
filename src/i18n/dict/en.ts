@@ -646,6 +646,11 @@ export const en = {
     restoreSection: 'Restore',
     restoreDesc: 'Choose a previously saved backup file.',
     mergeDone: 'Merge complete',
+    mergeRemaining: 'Merge remaining records',
+    mergeRemainingDescription: 'You can merge the remaining records and keep the clients with active sharpenings on this device. Sharpenings deleted together with those clients in the backup will also stay on this device.',
+    mergeChooseAnother: 'Select Cancel and choose a different backup.',
+    conflictingClients: (count: number) => `Clients involved (${count})`,
+    clientsKeptOnMerge: 'Clients kept due to a conflict',
     addedNew: 'Added new',
     updatedNewer: 'Updated (file is newer)',
     keptUnchanged: 'Kept unchanged',
@@ -684,8 +689,8 @@ export const en = {
     recoveryPoints: 'Recovery points',
     recoveryPreviewFile: (date: string, size: string) => `Recovery point from ${date} · ${size} bytes`,
     recoveryFallback: {
-      invalid: (date: string) => `The latest recovery point is damaged. The previous copy from ${date} is shown.`,
-      unreadable: (date: string) => `The latest recovery point could not be read. The previous copy from ${date} is shown.`,
+      invalid: (date: string) => `A recovery point is damaged. The available copy from ${date} is shown.`,
+      unreadable: (date: string) => `A recovery point could not be read. The available copy from ${date} is shown.`,
     },
     recoveryReadErrors: {
       invalid: 'The available recovery points failed validation. Choose an external JSON file.',
