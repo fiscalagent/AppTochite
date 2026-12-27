@@ -1,3 +1,10 @@
+## [3.0.3](https://github.com/fiscalagent/AppTochite/compare/v3.0.2...v3.0.3) (2026-12-27)
+
+
+### fix
+
+* восстановить скачивание APK и прямой экспорт камней ([](https://github.com/fiscalagent/AppTochite/commit/113c71f012df5e325fd62fd4d7c0bd8f7d8da7dd))
+
 ## [3.0.2](https://github.com/fiscalagent/AppTochite/compare/v3.0.1...v3.0.2) (2026-12-25)
 
 
