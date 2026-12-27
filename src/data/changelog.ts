@@ -7,6 +7,13 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '3.0.3',
+    date: '2026-12-27',
+    changes: [
+      'восстановить скачивание APK и прямой экспорт камней',
+    ],
+  },
+  {
     version: '3.0.2',
     date: '2026-12-25',
     changes: [
