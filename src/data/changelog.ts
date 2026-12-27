@@ -7,6 +7,13 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '3.1.0',
+    date: '2026-12-27',
+    changes: [
+      'улучшить резервные копии, восстановление и объединение данных',
+    ],
+  },
+  {
     version: '3.0.3',
     date: '2026-12-27',
     changes: [
