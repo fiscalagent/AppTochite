@@ -1,3 +1,80 @@
+## [3.0.2](https://github.com/fiscalagent/AppTochite/compare/v3.0.1...v3.0.2) (2026-12-25)
+
+
+### fix
+
+* **backup:** защитить импорт и внешние резервные копии ([](https://github.com/fiscalagent/AppTochite/commit/9c5a38260475c00a9286a8b9441cb167d80e55dd))
+
+## [3.0.1](https://github.com/fiscalagent/AppTochite/compare/v3.0.0...v3.0.1) (2026-12-24)
+
+
+### fix
+
+* **ui:** обновить новогодние иконки и исправить описание версии 3.0.0 ([](https://github.com/fiscalagent/AppTochite/commit/9a51d1259c085dfd9348bdfd831ed536c73a0b2c))
+
+# [3.0.0](https://github.com/fiscalagent/AppTochite/compare/v2.12.0...v3.0.0) (2026-12-24)
+
+
+### feat
+
+* **backup:** ускорить работу с фотографиями и защитить восстановление ([](https://github.com/fiscalagent/AppTochite/commit/6c1ca2aa6d2c5c1be7f4e5058cc0ad62996c3b50))
+* **ui:** добавить новогодний декор на главный экран ([](https://github.com/fiscalagent/AppTochite/commit/07a53bb5b525ea1c0fe4792631b2c8c54d7837d1))
+
+
+### BREAKING CHANGE
+
+* **backup:** локальная база обновляется до схемы v12. Для возврата к
+версии со схемой v11 нужно импортировать совместимый JSON в чистую базу.
+
+# [2.12.0](https://github.com/fiscalagent/AppTochite/compare/v2.11.7...v2.12.0) (2026-12-23)
+
+
+### feat
+
+* **backup:** ускорить запуск и защитить резервные копии ([](https://github.com/fiscalagent/AppTochite/commit/84490effead7bcdfcde0c34cc2a9048139fa7ec3))
+
+## [2.11.7](https://github.com/fiscalagent/AppTochite/compare/v2.11.6...v2.11.7) (2026-12-22)
+
+
+### perf
+
+* снизить нагрузку при добавлении и отправке фотографий ([](https://github.com/fiscalagent/AppTochite/commit/e2fe83e6ef47b1535100615087e1dbeece327cfd))
+
+## [2.11.6](https://github.com/fiscalagent/AppTochite/compare/v2.11.5...v2.11.6) (2026-12-21)
+
+
+### perf
+
+* сократить загрузку фотографий в истории, списках, статистике и корзине ([](https://github.com/fiscalagent/AppTochite/commit/63c151f7def70db0ec9cd1935bb96905fe6acacb))
+
+## [2.11.5](https://github.com/fiscalagent/AppTochite/compare/v2.11.4...v2.11.5) (2026-12-21)
+
+
+### fix
+
+* **android:** добавить безопасное восстановление при сбоях запуска ([](https://github.com/fiscalagent/AppTochite/commit/0f7f73796b5ed36dcca1eb607334135512aef5ef))
+
+## [2.11.4](https://github.com/fiscalagent/AppTochite/compare/v2.11.3...v2.11.4) (2026-12-21)
+
+
+### fix
+
+* **backup:** remove 200 MiB import limit and batch photo writes atomically ([](https://github.com/fiscalagent/AppTochite/commit/401297a4a4825359c4abdde6f888cfa25b84023f))
+
+## [2.11.3](https://github.com/fiscalagent/AppTochite/compare/v2.11.2...v2.11.3) (2026-11-21)
+
+
+### fix
+
+* make backup export and restore safer ([](https://github.com/fiscalagent/AppTochite/commit/7c50b0e8fdbb6675545d0c6b4679f39d3dacb6a5))
+
+## [2.11.2](https://github.com/fiscalagent/AppTochite/compare/v2.11.1...v2.11.2) (2026-11-21)
+
+
+### fix
+
+* recover missing OPFS auto backup ([](https://github.com/fiscalagent/AppTochite/commit/b13b3f3b91224add5cb3d1e34e0669b87b8f7599))
+
 ## [2.11.1](https://github.com/fiscalagent/AppTochite/compare/v2.11.0...v2.11.1) (2026-10-22)
 
 

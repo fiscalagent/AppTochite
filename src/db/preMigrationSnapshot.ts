@@ -1,12 +1,11 @@
 import { CURRENT_SCHEMA_VERSION } from './db'
+import { SHARPENING_PHOTOS_SCHEMA_VERSION } from './sharpeningPhotos'
+import { readAutoBackupFromIDB } from '../utils/autoBackupSnapshot'
+import { commitOPFSBackup, getCommittedOPFSFile, getOPFSBackupDirectory, withOPFSBackupLock, writeOPFSFile } from '../utils/opfsBackupFile'
 
 const DB_NAME = 'AppTochiteDB'
 const SNAPSHOT_PREFIX = 'apptochite-pre-migration-'
 const TTL_DAYS = 15
-
-// Те же таблицы, что в exportBackup(): данные пользователя + meta.
-// settings/analyticsQueue device-specific и в бэкап не идут.
-const STORES = ['clients', 'sharpenings', 'stones', 'steels', 'knives', 'meta'] as const
 
 interface SnapshotData {
   clients: unknown[]
@@ -33,51 +32,31 @@ function dexieVersion(rawIdbVersion: number): number {
   return rawIdbVersion / 10
 }
 
-// Открывает БД без явной версии — апгрейд не запускается. Если БД не существует,
-// IDB создаст пустую v1; мы её распознаём (upgradeneeded или 0 stores) и удаляем,
-// возвращая null. Кросс-браузерно — не используем indexedDB.databases().
+// При отсутствии БД отменяем транзакцию её создания. Отдельное удаление
+// могло бы затронуть БД, которую тем временем открыла другая вкладка.
 function openIfExists(dbName: string): Promise<ExistingDb | null> {
   return new Promise((resolve, reject) => {
-    let wasCreated = false
+    let absent = false
     const req = indexedDB.open(dbName)
-    req.onerror = () => reject(req.error)
+    req.onerror = () => {
+      if (absent && req.error?.name === 'AbortError') resolve(null)
+      else reject(req.error)
+    }
     req.onblocked = () => reject(new Error('blocked'))
-    req.onupgradeneeded = () => { wasCreated = true }
+    req.onupgradeneeded = () => {
+      absent = true
+      req.transaction?.abort()
+    }
     req.onsuccess = () => {
       const db = req.result
-      if (wasCreated || db.objectStoreNames.length === 0) {
+      if (db.objectStoreNames.length === 0) {
         db.close()
-        const del = indexedDB.deleteDatabase(dbName)
-        del.onsuccess = () => resolve(null)
-        del.onerror = () => resolve(null)
-        del.onblocked = () => resolve(null)
+        resolve(null)
       } else {
         resolve({ db, version: dexieVersion(db.version) })
       }
     }
   })
-}
-
-function readAll(db: IDBDatabase, storeName: string): Promise<unknown[]> {
-  return new Promise((resolve, reject) => {
-    if (!db.objectStoreNames.contains(storeName)) {
-      resolve([])
-      return
-    }
-    const tx = db.transaction(storeName, 'readonly')
-    const req = tx.objectStore(storeName).getAll()
-    req.onsuccess = () => resolve(req.result as unknown[])
-    req.onerror = () => reject(req.error)
-  })
-}
-
-async function readSnapshotData(db: IDBDatabase): Promise<SnapshotData> {
-  const [clients, sharpenings, stones, steels, knives, meta] = await Promise.all(
-    STORES.map(s => readAll(db, s))
-  )
-  const data: SnapshotData = { clients, sharpenings, stones, steels, knives }
-  if (meta.length > 0) data.meta = meta
-  return data
 }
 
 function snapshotFilename(schemaVersion: number, date: Date): string {
@@ -143,25 +122,23 @@ export async function maybeCreatePreMigrationSnapshot(
   }
 
   try {
-    const data = await readSnapshotData(existing.db)
+    if (typeof navigator === 'undefined' || !navigator.storage?.getDirectory) return
+    const root = await navigator.storage.getDirectory()
     const schemaVersion = existing.version
+    const snapshot = await readAutoBackupFromIDB(existing.db, schemaVersion)
     existing.db.close()
     existing = null
 
-    const snapshot: PreMigrationSnapshot = {
-      version: 2,
-      exportedAt: new Date().toISOString(),
-      schemaVersion,
-      data,
+    if (snapshot) {
+      if (schemaVersion < SHARPENING_PHOTOS_SCHEMA_VERSION && codeVersion >= SHARPENING_PHOTOS_SCHEMA_VERSION) {
+        await withOPFSBackupLock(async () => {
+          const protectedRoot = await getOPFSBackupDirectory(root, true)
+          if (!await getCommittedOPFSFile(protectedRoot)) await commitOPFSBackup(protectedRoot, snapshot)
+        })
+      } else {
+        await writeOPFSFile(root, snapshotFilename(schemaVersion, new Date()), snapshot)
+      }
     }
-
-    if (typeof navigator === 'undefined' || !navigator.storage?.getDirectory) return
-    const root = await navigator.storage.getDirectory()
-    const name = snapshotFilename(schemaVersion, new Date())
-    const handle = await root.getFileHandle(name, { create: true })
-    const writable = await handle.createWritable()
-    await writable.write(JSON.stringify(snapshot))
-    await writable.close()
 
     await cleanupExpired(root, new Date())
   } catch (err) {

@@ -1,9 +1,11 @@
 import { useRef, useState, type ChangeEvent } from 'react'
 import { db } from '../../db/instance'
 import { VERSION_LABEL } from '../../version'
+import { launchTrace } from '../../utils/launchGuard'
 import { dicts, ru } from '../../i18n/dict'
 import { applyHtmlLang, readStoredLocale } from '../../i18n/locale'
 import { restoreBackup, type BackupFile } from '../../utils/backup'
+import { BackupValidationError, backupValidationMessage } from '../../utils/backupImport'
 import { inspectDevice, parseRecovery } from './recovery'
 import s from './Recovery.module.css'
 
@@ -24,6 +26,7 @@ export function Recovery({ interrupted, onNormal }: { interrupted: boolean; onNo
     const file = e.target.files?.[0]
     e.target.value = ''
     if (!file || phase !== 'idle') return
+    setPreview(null)
     setConsent(false)
     setError('')
     setPhase('reading')
@@ -34,7 +37,8 @@ export function Recovery({ interrupted, onNormal }: { interrupted: boolean; onNo
       const counts = await inspectDevice(db)
       setPreview({ backup, counts })
     } catch (err) {
-      setError(err instanceof RangeError ? t.backup.resourceError : message)
+      setError(err instanceof BackupValidationError ? backupValidationMessage(err, t.backup.validation) :
+        err instanceof RangeError ? t.backup.resourceError : message)
     } finally {
       setPhase('idle')
     }
@@ -50,7 +54,8 @@ export function Recovery({ interrupted, onNormal }: { interrupted: boolean; onNo
       setPreview(null)
       setPhase('done')
     } catch (err) {
-      setError(err instanceof Error && err.name === 'QuotaExceededError' ? t.backup.noSpace : r.failed)
+      setError(err instanceof BackupValidationError ? backupValidationMessage(err, t.backup.validation) :
+        err instanceof Error && err.name === 'QuotaExceededError' ? t.backup.noSpace : r.failed)
       setConsent(false)
       setPhase('idle')
     }
@@ -58,6 +63,7 @@ export function Recovery({ interrupted, onNormal }: { interrupted: boolean; onNo
 
   return <main className={s.page}>
     <small>AppTochite · {VERSION_LABEL}</small>
+    {launchTrace() && <details><summary>{r.diagnostics}</summary><code>{launchTrace()}</code></details>}
     <h1>{r.title}</h1>
     {error && <p role="alert" className={s.warning}>{error}</p>}
     {phase === 'done' ? <p role="status">{r.done}</p> :

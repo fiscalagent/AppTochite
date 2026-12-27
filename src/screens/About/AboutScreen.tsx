@@ -16,6 +16,7 @@ import s from './AboutScreen.module.css'
 import AppLogo from '../../components/AppLogo/AppLogo'
 import BugReportSheet from '../../components/BugReportSheet/BugReportSheet'
 import EasterEgg from '../../components/EasterEgg/EasterEgg'
+import NativeUpdateButton from '../../components/MigrationPrompt/NativeUpdateButton'
 
 const IconChevronLeft = () => (
   <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
@@ -122,14 +123,9 @@ export default function AboutScreen() {
                   : t.about.updateHintBrowser}
             </span>
             {IS_CAPACITOR && apkUrl && (
-              <a
-                href={apkUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className={s.downloadBtn}
-              >
+              <NativeUpdateButton apkUrl={apkUrl} className={s.downloadBtn}>
                 {t.about.downloadApk(latestVersion)}
-              </a>
+              </NativeUpdateButton>
             )}
             {releaseUrl && (
               <a

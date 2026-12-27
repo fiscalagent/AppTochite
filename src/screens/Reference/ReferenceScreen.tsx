@@ -7,7 +7,7 @@ import { db, type Stone, type StoneCoolant, type GritSource, type Steel, type Kn
 import Autocomplete from '../../components/Autocomplete/Autocomplete'
 import { useToast } from '../../components/Toast/ToastContext'
 import { getGritDisplay, getGritSortValue, GRIT_TABLE, fromFepa, fromJis, fromMk, fromMicrons, type GritDisplayMode } from '../../data/gritTable'
-import { buildCSV } from '../../utils/backup'
+import { buildCSV, downloadBlob } from '../../utils/backup'
 import { track } from '../../services/analytics'
 import { normSteel } from '../../utils/steelMatch'
 import { readSpreadsheet, detectColumns, extractRows, prepareImport, parseCsv, type ColumnMapping, type SkipReason, type PreparedKnife } from '../../utils/knifeImport'
@@ -479,8 +479,8 @@ function downloadCSV(csv: string, filename: string) {
   URL.revokeObjectURL(url)
 }
 
-function downloadStonesCSV(stones: Stone[]) {
-  downloadCSV(buildCSV([
+function buildStonesCSV(stones: Stone[]) {
+  return buildCSV([
     ['Название', 'мкм', 'FEPA', 'JIS', 'ГОСТ', 'тип', 'СОЖ'],
     ...stones.map(st => [
       st.brand,
@@ -491,7 +491,7 @@ function downloadStonesCSV(stones: Stone[]) {
       st.type    ? enumLabel(ru.enums.stoneType, st.type) : null,
       st.coolant ? enumLabel(ru.enums.coolant, st.coolant) : null,
     ]),
-  ]), 'stones.csv')
+  ])
 }
 
 function downloadSteelsCSV(steels: Steel[]) {
@@ -587,6 +587,8 @@ function fuzzyScore(query: string, target: string): number {
 
 function StonesTab({ search }: { search: string }) {
   const { t, locale } = useLocale()
+  const { showToast } = useToast()
+  const [exporting, setExporting] = useState(false)
   const [open, setOpen] = useState(false)
   const [brand, setBrand] = useState('')
   const [gritSource, setGritSource] = useState<GritSource | ''>('')
@@ -617,6 +619,24 @@ function StonesTab({ search }: { search: string }) {
     () => db.stones.toArray().then(arr => arr.sort(compareStonesForSort)),
     []
   )
+
+  async function exportStones() {
+    if (!stones || exporting) return
+    setExporting(true)
+    try {
+      const csv = buildStonesCSV(stones)
+      if (import.meta.env.MODE === 'capacitor') {
+        const { saveStonesCsv } = await import('../../plugins/safFolder')
+        if (await saveStonesCsv(csv)) showToast(t.reference.stonesExportSaved)
+      } else {
+        downloadBlob(new Blob([csv], { type: 'text/csv;charset=utf-8' }), 'stones.csv')
+      }
+    } catch {
+      showToast(t.reference.stonesExportError)
+    } finally {
+      setExporting(false)
+    }
+  }
 
   const allFiltered = stones?.filter(st => {
     if (filterTypes.size > 0 && (st.type == null || !filterTypes.has(st.type))) return false
@@ -846,7 +866,7 @@ function StonesTab({ search }: { search: string }) {
             {t.reference.addStone}
           </button>
           <div className={s.csvActions}>
-            <button className={s.csvBtn} onClick={() => downloadStonesCSV(stones ?? [])}>{t.reference.exportCsv}</button>
+            <button className={s.csvBtn} onClick={exportStones} disabled={!stones || exporting}>{t.reference.exportCsv}</button>
             <button className={s.csvBtn} onClick={() => fileInputRef.current?.click()}>{t.reference.importCsv}</button>
           </div>
         </>

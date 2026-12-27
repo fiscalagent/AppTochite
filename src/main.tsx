@@ -4,6 +4,7 @@ import './styles/tokens.css'
 import './styles/reset.css'
 import App from './App'
 import { seedDatabase } from './db/seed'
+import { markLaunch } from './utils/launchGuard'
 import { maybeCreatePreMigrationSnapshot } from './db/preMigrationSnapshot'
 import { track } from './services/analytics'
 import { applyFontScale, readStoredFontScale } from './config/fontScale'
@@ -39,7 +40,9 @@ window.addEventListener('unhandledrejection', (e) =>
 async function bootstrap() {
   // Если в IndexedDB версия схемы ниже кодовой — снапшот ДО открытия Dexie.
   // Страховка от ошибок в наших миграциях. Сбои логируются, старт не блокируют.
+  if (import.meta.env.MODE === 'capacitor') markLaunch('schema')
   await maybeCreatePreMigrationSnapshot()
+  if (import.meta.env.MODE === 'capacitor') markLaunch('seed')
   seedDatabase().catch(err => console.error('[AppTochite] seed failed:', err))
   createRoot(document.getElementById('root')!).render(
     <StrictMode>

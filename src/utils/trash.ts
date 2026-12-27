@@ -1,4 +1,5 @@
 import type { AppTochiteDB, Client, Sharpening } from '../db/instance'
+import { getSharpeningPhotoTable, photosForSharpening } from '../db/sharpeningPhotos'
 import { uuid } from './uuid'
 
 export const TRASH_TTL_MS = 3 * 24 * 60 * 60 * 1000
@@ -64,23 +65,51 @@ export async function restoreBatch(database: AppTochiteDB, batchId: string): Pro
   })
 }
 
-export async function purgeBatch(database: AppTochiteDB, batchId: string): Promise<void> {
-  await database.transaction('rw', [database.clients, database.sharpenings], async () => {
-    const { clients, sharpenings } = await batchKeys(database, batchId)
-    await database.clients.bulkDelete(clients)
-    await database.sharpenings.bulkDelete(sharpenings.map(s => s.id))
+async function purgeRecords(
+  database: AppTochiteDB,
+  select: () => Promise<{ clients: number[]; sharpenings: number[] }>,
+) {
+  const photos = getSharpeningPhotoTable(database)
+  const tables = [database.clients, database.sharpenings]
+  return database.transaction('rw', photos ? [...tables, photos] : tables, async () => {
+    const { clients, sharpenings } = await select()
+    if (photos) for (const id of sharpenings) await photosForSharpening(photos, id).delete()
+    await database.sharpenings.bulkDelete(sharpenings)
+
+    const removableClients: number[] = []
+    for (const id of clients) {
+      if (await database.sharpenings.where('clientId').equals(id).limit(1).count() === 0) removableClients.push(id)
+    }
+    await database.clients.bulkDelete(removableClients)
+    return {
+      clientsRetained: clients.length - removableClients.length,
+      deleted: removableClients.length + sharpenings.length,
+    }
   })
+}
+
+export async function purgeBatch(database: AppTochiteDB, batchId: string): Promise<{ clientsRetained: number }> {
+  const { clientsRetained } = await purgeRecords(database, async () => {
+    const { clients, sharpenings } = await batchKeys(database, batchId)
+    return { clients, sharpenings: sharpenings.map(row => row.id) }
+  })
+  return { clientsRetained }
 }
 
 export async function purgeExpired(database: AppTochiteDB, now: Date = new Date()): Promise<number> {
   const threshold = new Date(now.getTime() - TRASH_TTL_MS)
-  return database.transaction('rw', [database.clients, database.sharpenings], async () => {
+  const { deleted } = await purgeRecords(database, async () => {
     const clients = await database.clients.where('deletedAt').between(new Date(0), threshold, true, true).primaryKeys()
-    const sharpenings = await database.sharpenings.where('deletedAt').between(new Date(0), threshold, true, true).primaryKeys()
-    await database.clients.bulkDelete(clients)
-    await database.sharpenings.bulkDelete(sharpenings)
-    return clients.length + sharpenings.length
+    const expired: { id: number; clientId: number }[] = []
+    await database.sharpenings.where('deletedAt').between(new Date(0), threshold, true, true).each(row => {
+      if (row.id != null) expired.push({ id: row.id, clientId: row.clientId })
+    })
+    // Keep legacy orphans available for recovery until the user acts.
+    const clientIds = [...new Set(expired.map(row => row.clientId))]
+    const existing = new Set(await database.clients.where(':id').anyOf(clientIds).primaryKeys())
+    return { clients, sharpenings: expired.filter(row => existing.has(row.clientId)).map(row => row.id) }
   })
+  return deleted
 }
 
 export interface TrashGroup {

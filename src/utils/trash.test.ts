@@ -116,16 +116,16 @@ describe('restoreBatch', () => {
     expect(sh!.deletedAt).toBeInstanceOf(Date)
   })
 
-  it('оставляет отдельно удалённую заточку в корзине после окончательного удаления клиента', async () => {
+  it('оставляет клиента в корзине, пока отдельно удалённая заточка ссылается на него', async () => {
     const clientId = await db.clients.add({ name: 'X', isSelf: false, createdAt: new Date() })
     const shId = await db.sharpenings.add({ clientId, knifeBrand: 'Mora', receivedAt: new Date(), status: 'accepted' })
     const sharpeningBatch = await softDeleteSharpening(db, shId)
     const clientBatch = await softDeleteClient(db, clientId)
     expect(await restoreBatch(db, sharpeningBatch)).toEqual({ blocked: 1 })
 
-    await purgeBatch(db, clientBatch)
+    expect(await purgeBatch(db, clientBatch)).toEqual({ clientsRetained: 1 })
     expect(await restoreBatch(db, sharpeningBatch)).toEqual({ blocked: 1 })
-    expect(await db.clients.get(clientId)).toBeUndefined()
+    expect(await db.clients.get(clientId)).toMatchObject({ deletedBatchId: clientBatch })
     expect(await db.sharpenings.get(shId)).toMatchObject({ deletedBatchId: sharpeningBatch, deletedAt: expect.any(Date) })
   })
 

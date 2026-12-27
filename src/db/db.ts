@@ -1,6 +1,7 @@
 import Dexie, { type Table } from 'dexie'
 import { GRIT_TABLE, fromFepa, fromJis } from '../data/gritTable'
 import { uuid } from '../utils/uuid'
+import { SHARPENING_PHOTOS_KEY, SHARPENING_PHOTOS_STORE } from './sharpeningPhotos'
 
 export interface Meta {
   key: string
@@ -152,7 +153,7 @@ export interface AnalyticsQueueItem {
 
 // Текущая максимальная версия схемы. БАМПИТЬ при добавлении новой `this.version(N)`
 // в конструкторе ниже, иначе preMigrationSnapshot не сработает на новой миграции.
-export const CURRENT_SCHEMA_VERSION = 11
+export const CURRENT_SCHEMA_VERSION = 12
 
 export class AppTochiteDB extends Dexie {
   clients!: Table<Client>
@@ -164,7 +165,7 @@ export class AppTochiteDB extends Dexie {
   settings!: Table<Setting>
   analyticsQueue!: Table<AnalyticsQueueItem>
 
-  constructor(name = 'AppTochiteDB') {
+  constructor(name = 'AppTochiteDB', schemaVersion = CURRENT_SCHEMA_VERSION) {
     super(name)
     // v1: initial schema
     this.version(1).stores({
@@ -286,6 +287,11 @@ export class AppTochiteDB extends Dexie {
     this.version(11).stores({
       sharpenings: '++id, clientId, status, receivedAt, deletedAt, guid, [clientId+status], [clientId+knifeBrand], [status+receivedAt], [clientId+receivedAt]',
     })
+    if (schemaVersion >= 12) {
+      // The versionchange transaction only adds the table. The photo archive
+      // moves in resumable batches after a full OPFS snapshot has been committed.
+      this.version(12).stores({ [SHARPENING_PHOTOS_STORE]: SHARPENING_PHOTOS_KEY })
+    }
   }
 }
 

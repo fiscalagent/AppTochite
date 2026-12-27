@@ -1,5 +1,6 @@
 import { clientCounts } from '../../db/sharpeningReads'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
+import { markLaunch } from '../../utils/launchGuard'
 import { Link } from 'react-router-dom'
 import { useLiveQuery } from 'dexie-react-hooks'
 import { db } from '../../db/instance'
@@ -11,6 +12,7 @@ import { track } from '../../services/analytics'
 import { useT, useLocale } from '../../i18n'
 import type { Locale } from '../../i18n/locale'
 import type { Client } from '../../db/instance'
+import newYearSprig from '../../assets/new-year-sprig.png'
 import s from './ClientList.module.css'
 import AppLogo from '../../components/AppLogo/AppLogo'
 import InstallBanner from '../../components/InstallNudge/InstallBanner'
@@ -122,6 +124,11 @@ export default function ClientList() {
     })
   }, [])
 
+  const loaded = rows !== undefined
+  useEffect(() => {
+    if (loaded && import.meta.env.MODE === 'capacitor') markLaunch('clients')
+  }, [loaded])
+
   const trimmed = query.trim()
   const visible = trimmed
     ? (rows ?? []).filter(r => matchesQuery(r.client, trimmed))
@@ -148,6 +155,8 @@ export default function ClientList() {
           </Link>
         </div>
       </div>
+
+      <img className={s.newYearSprig} src={newYearSprig} width={448} height={69} alt="" />
 
       <div className={s.searchWrap}>
         <input

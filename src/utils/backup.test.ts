@@ -4,88 +4,233 @@ import {
   isValidBackup,
   hasValidBackupClientLinks,
   buildCSV,
-  reviveDates,
   exportBackup,
   restoreBackup,
   mergeBackup,
   buildSharpeningCSV,
   performOPFSBackup,
   getOPFSBackupMeta,
+  getOPFSBackupErrors,
   readOPFSBackup,
+  readFolderBackup,
+  readFolderPrevBackup,
   getDailyBackupMeta,
   readDailyBackup,
+  createPreRestoreSnapshot,
+  getPreRestoreSnapshotMeta,
+  readPreRestoreSnapshot,
+  StaleRecoveryPointError,
   type BackupFile,
 } from './backup'
+import { parseBackup } from './backupImport'
+import { MockFileHandle, mockOPFS } from '../test-fixtures/mockOPFS'
+import duplicateClientBackup from '../test-fixtures/backup-duplicate-client.json'
 import { AppTochiteDB } from '../db/db'
 import { fromJis } from '../data/gritTable'
+import { readAutoBackupFromIDB } from './autoBackupSnapshot'
+import { SHARPENING_PHOTOS_STORE, type StoredSharpening } from '../db/sharpeningPhotos'
+import { commitOPFSBackup } from './opfsBackupFile'
+import { purgeBatch, restoreBatch, softDeleteSharpening } from './trash'
 
 vi.mock('../services/analytics', () => ({ track: async () => {} }))
 
-// ─── OPFS mock ───────────────────────────────────────────────────────────────
+describe('pre-import recovery point', () => {
+  let database: AppTochiteDB
+  const savedAt = new Date('2026-01-15T12:00:00Z')
+  const stored = parseBackup(JSON.stringify(makeValidBackup({
+    clients: [{ id: 1, name: 'Пробный', isSelf: false, createdAt: savedAt }],
+    sharpenings: [
+      { id: 1, clientId: 1, knifeBrand: 'Test knife', receivedAt: savedAt, status: 'accepted',
+        photosBefore: ['two', 'one'], photosAfter: ['four', 'three'] },
+      { id: 2, clientId: 1, knifeBrand: 'Trash', receivedAt: savedAt, status: 'done', deletedAt: savedAt },
+    ],
+    meta: [{ key: 'test', value: true }],
+  })))
 
-class MockWritable {
-  private chunks: string[] = []
-  async write(data: string) { this.chunks.push(data) }
-  async close() {}
-  get content() { return this.chunks.join('') }
-}
-
-class MockFileHandle {
-  writables: MockWritable[] = []
-  private _content = ''
-  private _lastModified = 0
-  async createWritable() {
-    const w = new MockWritable()
-    this.writables.push(w)
-    // simulate close committing content
-    const origClose = w.close.bind(w)
-    w.close = async () => {
-      await origClose()
-      this._content = w.content
-      this._lastModified = Date.now()
-    }
-    return w
-  }
-  async getFile() {
-    // Байтовый (UTF-8) размер, а не длина JS-строки — как у реального File System
-    // Access/OPFS API, где write() кодирует строку в UTF-8 перед записью на диск.
-    // verifyAutoBackup сверяет именно это, а Кириллица в контенте (имена, комментарии)
-    // делает разницу между .length и байтовым размером не косметической.
-    return { text: async () => this._content, size: new TextEncoder().encode(this._content).length, lastModified: this._lastModified } as unknown as File
-  }
-  get lastContent() { return this._content }
-}
-
-class MockOPFSRoot {
-  files = new Map<string, MockFileHandle>()
-
-  async getFileHandle(name: string, opts?: { create?: boolean }) {
-    if (!this.files.has(name)) {
-      if (opts?.create) this.files.set(name, new MockFileHandle())
-      else throw new DOMException('NotFoundError', 'NotFoundError')
-    }
-    return this.files.get(name)!
-  }
-
-  async removeEntry(name: string) {
-    if (!this.files.delete(name)) throw new DOMException('NotFoundError', 'NotFoundError')
-  }
-}
-
-function mockOPFS() {
-  const root = new MockOPFSRoot()
-  vi.stubGlobal('navigator', {
-    ...navigator,
-    storage: { getDirectory: async () => root },
+  beforeEach(() => { database = makeDB(12) })
+  afterEach(async () => {
+    await database.delete()
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
   })
-  return root
-}
+
+  async function apply(mode: 'replace' | 'merge', checkCurrent: () => Promise<void>) {
+    const incoming = makeValidBackup({
+      clients: [{ id: 2, name: 'Incoming', isSelf: false, createdAt: savedAt }],
+      meta: [{ key: 'imported', value: true }],
+    })
+    if (mode === 'replace') await restoreBackup(database, incoming, undefined, { checkCurrent })
+    else await mergeBackup(database, incoming, checkCurrent)
+  }
+
+  it.each(['replace', 'merge'] as const)('checks writes from another connection and restores the state before %s', async mode => {
+    mockOPFS()
+    await restoreBackup(database, stored, undefined, { recoveryPoint: true })
+    if (mode === 'merge') await database.meta.clear()
+    const first = await createPreRestoreSnapshot(database)
+    if (first.status !== 'created') throw new Error(JSON.stringify(first))
+    const other = new AppTochiteDB(database.name, 12)
+    try {
+      // Photo-only change with identical size and timestamps.
+      await other.table(SHARPENING_PHOTOS_STORE).update([1, 'photosBefore', 1], { value: 'new' })
+      const current = (await exportBackup(database)).data
+      await expect(apply(mode, first.checkCurrent)).rejects.toBeInstanceOf(StaleRecoveryPointError)
+      expect((await exportBackup(database)).data).toEqual(current)
+      const fresh = await createPreRestoreSnapshot(database)
+      if (fresh.status !== 'created') throw new Error(JSON.stringify(fresh))
+      await apply(mode, fresh.checkCurrent)
+      expect((await exportBackup(database)).data).not.toEqual(current)
+      database.close()
+      expect(await getPreRestoreSnapshotMeta()).toMatchObject({ status: 'opened', meta: fresh.meta })
+      const copy = await readPreRestoreSnapshot()
+      if (copy.status !== 'opened') throw new Error(copy.reason)
+      expect(copy.meta).toEqual(fresh.meta)
+      expect(copy.fallback).toBeNull()
+      expect(copy.backup.data).toEqual(current)
+      const target = makeDB(12)
+      try {
+        await target.meta.put({ key: 'imported', value: true })
+        await restoreBackup(target, copy.backup, undefined, { recoveryPoint: true })
+        expect((await exportBackup(target)).data).toEqual(current)
+      } finally {
+        await target.delete()
+      }
+    } finally {
+      other.close()
+    }
+  })
+
+  it.each(['quota', 'write', 'corruption', 'read', 'marker'] as const)('keeps the previous point on %s failure', async failure => {
+    const root = mockOPFS()
+    await database.meta.put({ key: 'test', value: 1 })
+    expect(await createPreRestoreSnapshot(database)).toMatchObject({ status: 'created' })
+    const previous = await readPreRestoreSnapshot()
+    await database.meta.put({ key: 'test', value: 2 })
+    const directory = [...root.directories.values()][0]
+    const slot = await directory.getFileHandle('apptochite-auto.json', { create: true })
+    const next = slot.createWritable.bind(slot)
+    if (failure === 'marker') {
+      const get = directory.getFileHandle.bind(directory)
+      vi.spyOn(directory, 'getFileHandle').mockImplementation((name, options) => {
+        if (name === 'apptochite-auto.json.commit' && options?.create) throw new DOMException('Full', 'QuotaExceededError')
+        return get(name, options)
+      })
+    } else if (failure === 'read') {
+      vi.spyOn(slot, 'getFile').mockRejectedValueOnce(new Error('Read failed'))
+    } else {
+      vi.spyOn(slot, 'createWritable').mockImplementationOnce(async () => {
+        const writer = await next()
+        if (failure === 'quota') writer.close = async () => { throw new DOMException('Full', 'QuotaExceededError') }
+        if (failure === 'write') writer.write = async () => { throw new Error('Write failed') }
+        if (failure === 'corruption') {
+          const write = writer.write.bind(writer)
+          writer.write = async input => write((await (input as Blob).text()).replace('"value":2', '"value":3'))
+        }
+        return writer
+      })
+    }
+    const reason = { quota: 'space', marker: 'space', write: 'write', corruption: 'verification', read: 'verification' }
+    expect(await createPreRestoreSnapshot(database)).toEqual({ status: 'error', reason: reason[failure] })
+    expect(await readPreRestoreSnapshot()).toEqual(previous)
+    expect(await database.meta.get('test')).toEqual({ key: 'test', value: 2 })
+  })
+
+  it.each(['json', 'read', 'text', 'stamp', 'duplicateId', 'duplicateGuid', 'links'] as const)(
+    'opens the previous point after a %s failure without modifying OPFS or the database', async failure => {
+      const root = mockOPFS()
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(savedAt.getTime())
+      await restoreBackup(database, stored, undefined, { recoveryPoint: true })
+      const previous = await createPreRestoreSnapshot(database)
+      if (previous.status !== 'created') throw new Error(previous.status)
+      await database.meta.put({ key: 'test', value: false })
+      const before = (await exportBackup(database)).data
+      clock.mockReturnValue(savedAt.getTime() + 86_400_000)
+      const directory = [...root.directories.values()][0]
+      const contents = structuredClone(stored)
+      const rows = contents.data.clients
+      if (failure === 'duplicateId') rows.push({ ...rows[0] })
+      if (failure === 'duplicateGuid') {
+        rows[0].guid = 'duplicate'
+        rows.push({ ...rows[0], id: 2 })
+      }
+      if (failure === 'links') contents.data.sharpenings[0].clientId = 99
+      await commitOPFSBackup(directory as unknown as FileSystemDirectoryHandle, new Blob([
+        failure === 'json' ? '{broken' : JSON.stringify(contents),
+      ]), { allowLegacy: false })
+      const slot = directory.files.get('apptochite-auto.json')!
+      if (failure === 'read') vi.spyOn(slot, 'getFile').mockRejectedValue(new DOMException('Read failed', 'NotReadableError'))
+      if (failure === 'text') {
+        const file = await slot.getFile()
+        vi.spyOn(file, 'text').mockRejectedValue(new DOMException('Read failed', 'NotReadableError'))
+        vi.spyOn(slot, 'getFile').mockResolvedValue(file)
+      }
+      if (failure === 'stamp') {
+        const writer = await slot.createWritable()
+        await writer.write('modified after confirmation')
+        await writer.close()
+      }
+      clock.mockRestore()
+      const files = () => [...directory.files].map(([name, file]) => [name, file.lastContent, file.writables.length])
+      const committed = files()
+      database.close()
+      expect(await readPreRestoreSnapshot()).toMatchObject({
+        status: 'opened', meta: previous.meta, backup: { data: stored.data },
+        fallback: failure === 'read' || failure === 'text' ? 'unreadable' : 'invalid',
+      })
+      expect(files()).toEqual(committed)
+      await database.open()
+      expect((await exportBackup(database)).data).toEqual(before)
+    },
+  )
+
+  it('distinguishes missing, damaged and inaccessible points and supports the legacy file', async () => {
+    const root = mockOPFS()
+    expect(await readPreRestoreSnapshot()).toEqual({ status: 'error', reason: 'missing' })
+    await restoreBackup(database, stored, undefined, { recoveryPoint: true })
+    const point = await createPreRestoreSnapshot(database)
+    if (point.status !== 'created') throw new Error(point.status)
+    const directory = [...root.directories.values()][0]
+    const slot = directory.files.get('apptochite-auto-alt.json')!
+    const slotFile = await slot.getFile()
+    vi.spyOn(slotFile, 'text').mockResolvedValue('{broken')
+    vi.spyOn(slot, 'getFile').mockResolvedValue(slotFile)
+    expect(await readPreRestoreSnapshot()).toEqual({ status: 'error', reason: 'invalid' })
+    const legacy = await root.getFileHandle('apptochite-before-restore.json', { create: true })
+    const writer = await legacy.createWritable()
+    await writer.write(JSON.stringify(stored))
+    await writer.close()
+    const file = await legacy.getFile()
+    expect(await readPreRestoreSnapshot()).toMatchObject({
+      status: 'opened', backup: { data: stored.data }, fallback: 'invalid',
+      meta: { date: new Date(file.lastModified), size: file.size },
+    })
+    vi.spyOn(navigator.storage, 'getDirectory').mockRejectedValue(new DOMException('Denied', 'SecurityError'))
+    expect(await readPreRestoreSnapshot()).toEqual({ status: 'error', reason: 'storage' })
+  })
+
+  it('only skips OPFS for an empty database and checks that it is still empty on import', async () => {
+    const root = mockOPFS()
+    vi.spyOn(navigator.storage, 'getDirectory').mockRejectedValue(new DOMException('Denied', 'SecurityError'))
+    const empty = await createPreRestoreSnapshot(database)
+    if (empty.status !== 'empty') throw new Error(JSON.stringify(empty))
+    expect(navigator.storage.getDirectory).not.toHaveBeenCalled()
+    await database.meta.put({ key: 'test', value: 0 })
+    await expect(apply('replace', empty.checkCurrent)).rejects.toBeInstanceOf(StaleRecoveryPointError)
+    expect(await createPreRestoreSnapshot(database)).toEqual({ status: 'error', reason: 'unavailable' })
+    await database.meta.clear()
+    const fresh = await createPreRestoreSnapshot(database)
+    if (fresh.status !== 'empty') throw new Error(JSON.stringify(fresh))
+    await apply('replace', fresh.checkCurrent)
+    expect(await database.clients.count()).toBe(1)
+    expect(root.directories.size).toBe(0)
+  })
+})
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
-function makeDB(): AppTochiteDB {
+function makeDB(schemaVersion = 11): AppTochiteDB {
   // Каждый тест получает свою изолированную БД с уникальным именем
-  return new AppTochiteDB(`test-backup-${Math.random().toString(36).slice(2)}`)
+  return new AppTochiteDB(`test-backup-${Math.random().toString(36).slice(2)}`, schemaVersion)
 }
 
 function makeValidBackup(overrides: Partial<BackupFile['data']> = {}): BackupFile {
@@ -151,35 +296,6 @@ describe('isValidBackup', () => {
       data: { clients: [], sharpenings: [], stones: [], steels: [], knives: [] },
     }
     expect(isValidBackup(withoutMeta)).toBe(true)
-  })
-})
-
-// ─── reviveDates ─────────────────────────────────────────────────────────────
-
-describe('reviveDates', () => {
-  it('конвертирует ISO-строку в Date', () => {
-    const result = reviveDates('receivedAt', '2026-01-15T12:00:00.000Z')
-    expect(result).toBeInstanceOf(Date)
-    expect((result as Date).getFullYear()).toBe(2026)
-  })
-
-  it('не трогает обычные строки', () => {
-    expect(reviveDates('name', 'Иванов')).toBe('Иванов')
-  })
-
-  it('не трогает числа', () => {
-    expect(reviveDates('price', 500)).toBe(500)
-  })
-
-  it('не трогает null', () => {
-    expect(reviveDates('x', null)).toBe(null)
-  })
-
-  it('парсится корректно через JSON.parse', () => {
-    const json = JSON.stringify({ date: '2026-03-01T00:00:00.000Z', name: 'test' })
-    const parsed = JSON.parse(json, reviveDates)
-    expect(parsed.date).toBeInstanceOf(Date)
-    expect(parsed.name).toBe('test')
   })
 })
 
@@ -359,6 +475,63 @@ describe('exportBackup + restoreBackup', () => {
     expect(await db.clients.toArray()).toMatchObject([{ name: 'Original' }])
   })
 
+  it.each([restoreBackup, mergeBackup])('%s validates ambiguous copies before opening a transaction', async apply => {
+    const date = new Date('2026-01-01T00:00:00Z')
+    const client = { id: 1, guid: 'shared-by-different-tables', name: 'Original', isSelf: false, createdAt: date }
+    const row = { id: 1, guid: client.guid, clientId: 1, knifeBrand: 'Original', receivedAt: date,
+      deletedAt: date, status: 'done' as const, photosBefore: ['one', 'two'], photosAfter: ['three'] }
+    const meta = { key: 'seedVersion', value: 3 }
+    const original = makeValidBackup({ clients: [client], sharpenings: [row], meta: [meta] })
+    await restoreBackup(db, original)
+    const readTables = () => Promise.all(db.tables.map(table => table.toArray()))
+    const before = await readTables()
+    const transaction = vi.spyOn(db, 'transaction')
+    try {
+      const cases: [Partial<BackupFile['data']>, string][] = [
+        [{ clients: [client, { ...client, guid: 'other' }] }, 'duplicateId'],
+        [{ clients: [client, { ...client, id: 2, deletedAt: date }] }, 'duplicateGuid'],
+        [{ sharpenings: [row, { ...row, guid: 'other' }] }, 'duplicateId'],
+        [{ sharpenings: [row, { ...row, id: 2 }] }, 'duplicateGuid'],
+        [{ stones: [{ id: 1, brand: 'A', isCustom: false }, { id: 1, brand: 'B', isCustom: false }] }, 'duplicateId'],
+        [{ meta: [meta, { ...meta, value: 4 }] }, 'duplicateMeta'],
+        [{ sharpenings: [{ ...row, receivedAt: new Date(NaN) }] }, 'date'],
+      ]
+      for (const [changes, reason] of cases) {
+        const invalid = { ...original, data: { ...original.data, ...changes } }
+        await expect(apply(db, invalid)).rejects.toMatchObject({ reason })
+      }
+      expect(transaction).not.toHaveBeenCalled()
+    } finally { transaction.mockRestore() }
+    expect(await readTables()).toEqual(before)
+  })
+
+  it('rejects corrupt fields in JSON before producing an import preview', () => {
+    const date = new Date('2026-01-01T00:00:00Z')
+    const original = makeValidBackup({
+      clients: [{ id: 1, name: 'Original', isSelf: false, createdAt: date }],
+      sharpenings: [{ id: 1, clientId: 1, knifeBrand: 'Original', receivedAt: date, status: 'accepted' }],
+    })
+    const client = original.data.clients[0]
+    const row = original.data.sharpenings[0]
+    for (const [changes, reason] of [
+      [{ clients: [{ ...client, createdAt: '2026-02-30T00:00:00Z' }] }, 'date'],
+      [{ clients: [{ ...client, createdAt: undefined }] }, 'date'],
+      [{ clients: [{ ...client, id: '1' }] }, 'id'],
+      [{ clients: [{ ...client, guid: 12 }] }, 'guid'],
+      [{ sharpenings: [{ ...row, clientId: '1' }] }, 'links'],
+      [{ sharpenings: [{ ...row, receivedAt: 0 }] }, 'date'],
+      [{ sharpenings: [{ ...row, deletedAt: 'invalid' }] }, 'date'],
+      [{ meta: [{ key: 'missing-value' }] }, 'meta'],
+      [{ meta: {} }, 'meta'],
+    ] as const) {
+      expect(() => parseBackup(JSON.stringify({ ...original, data: { ...original.data, ...changes } }), true))
+        .toThrow(expect.objectContaining({ reason }))
+    }
+    expect(() => parseBackup(JSON.stringify({ ...original, exportedAt: 'invalid' }))).toThrow(expect.objectContaining({
+      reason: 'date', field: 'exportedAt',
+    }))
+  })
+
   it('rejects an unlinked active sharpening during merge even if its client ID exists locally', async () => {
     const createdAt = new Date()
     await db.clients.add({ id: 42, name: 'Unrelated local client', isSelf: false, createdAt })
@@ -383,7 +556,7 @@ describe('exportBackup + restoreBackup', () => {
     const backup = makeValidBackup({ sharpenings: [
       { ...tombstone, id: 5, guid: 'same-sharpening' },
       { ...tombstone, id: 6, guid: 'unknown-sharpening' },
-      { ...tombstone, id: 8 },
+      { ...tombstone, id: 7 },
     ] })
 
     expect(await mergeBackup(db, backup)).toMatchObject({ added: 0, updated: 1, skipped: 2 })
@@ -594,9 +767,9 @@ describe('mergeBackup', () => {
   })
 
   it('конфликт: updatedAt файла новее → победила версия из файла', async () => {
-    await db.clients.add({ id: 1, name: 'Старый', isSelf: false, createdAt: new Date(), updatedAt: new Date('2026-01-01') })
+    await db.clients.add({ id: 1, guid: 'client', name: 'Старый', isSelf: false, createdAt: new Date(), updatedAt: new Date('2026-01-01') })
     const backup = makeValidBackup({
-      clients: [{ id: 1, name: 'Новый', isSelf: false, createdAt: new Date(), updatedAt: new Date('2026-06-01') }],
+      clients: [{ id: 1, guid: 'client', name: 'Новый', isSelf: false, createdAt: new Date(), updatedAt: new Date('2026-06-01') }],
     })
     const stats = await mergeBackup(db, backup)
     expect(stats.updated).toBe(1)
@@ -604,9 +777,9 @@ describe('mergeBackup', () => {
   })
 
   it('конфликт: updatedAt устройства новее → остаётся версия устройства', async () => {
-    await db.clients.add({ id: 1, name: 'Новый', isSelf: false, createdAt: new Date(), updatedAt: new Date('2026-06-01') })
+    await db.clients.add({ id: 1, guid: 'client', name: 'Новый', isSelf: false, createdAt: new Date(), updatedAt: new Date('2026-06-01') })
     const backup = makeValidBackup({
-      clients: [{ id: 1, name: 'Старый', isSelf: false, createdAt: new Date(), updatedAt: new Date('2026-01-01') }],
+      clients: [{ id: 1, guid: 'client', name: 'Старый', isSelf: false, createdAt: new Date(), updatedAt: new Date('2026-01-01') }],
     })
     const stats = await mergeBackup(db, backup)
     expect(stats.skipped).toBe(1)
@@ -614,9 +787,9 @@ describe('mergeBackup', () => {
   })
 
   it('бэкап без updatedAt трактуется как epoch — устройство побеждает', async () => {
-    await db.clients.add({ id: 1, name: 'Устройство', isSelf: false, createdAt: new Date(), updatedAt: new Date('2026-01-01') })
+    await db.clients.add({ id: 1, guid: 'client', name: 'Устройство', isSelf: false, createdAt: new Date(), updatedAt: new Date('2026-01-01') })
     const backup = makeValidBackup({
-      clients: [{ id: 1, name: 'Файл', isSelf: false, createdAt: new Date() }],
+      clients: [{ id: 1, guid: 'client', name: 'Файл', isSelf: false, createdAt: new Date() }],
     })
     const stats = await mergeBackup(db, backup)
     expect(stats.skipped).toBe(1)
@@ -624,10 +797,10 @@ describe('mergeBackup', () => {
   })
 
   it('tombstone из файла (deletedAt) побеждает активную запись на устройстве', async () => {
-    await db.clients.add({ id: 1, name: 'Активный', isSelf: false, createdAt: new Date(), updatedAt: new Date('2026-01-01') })
+    await db.clients.add({ id: 1, guid: 'client', name: 'Активный', isSelf: false, createdAt: new Date(), updatedAt: new Date('2026-01-01') })
     const backup = makeValidBackup({
       clients: [{
-        id: 1, name: 'Активный', isSelf: false, createdAt: new Date(),
+        id: 1, guid: 'client', name: 'Активный', isSelf: false, createdAt: new Date(),
         updatedAt: new Date('2026-06-01'),
         deletedAt: new Date('2026-06-01'),
         deletedBatchId: 'b-1',
@@ -644,14 +817,14 @@ describe('mergeBackup', () => {
     // знанием) клиента переименовали уже после момента удаления. Merge файла B
     // не должен возвращать удалённого клиента до истечения 3-дневного окна.
     await db.clients.add({
-      id: 1, name: 'Удалён на A', isSelf: false, createdAt: new Date(),
+      id: 1, guid: 'client', name: 'Удалён на A', isSelf: false, createdAt: new Date(),
       updatedAt: new Date('2026-05-10'),
       deletedAt: new Date('2026-05-10'),
       deletedBatchId: 'b-A',
     })
     const backup = makeValidBackup({
       clients: [{
-        id: 1, name: 'Переименован на B', isSelf: false, createdAt: new Date(),
+        id: 1, guid: 'client', name: 'Переименован на B', isSelf: false, createdAt: new Date(),
         updatedAt: new Date('2026-05-20'),
       }],
     })
@@ -665,10 +838,10 @@ describe('mergeBackup', () => {
   })
 
   it('заточка в корзине: свежий файл без deletedAt НЕ воскрешает запись', async () => {
-    const client = { id: 10, name: 'Клиент', isSelf: false, createdAt: new Date('2026-05-01') }
+    const client = { id: 10, guid: 'client', name: 'Клиент', isSelf: false, createdAt: new Date('2026-05-01') }
     await db.clients.add(client)
     await db.sharpenings.add({
-      id: 1, clientId: 10, knifeBrand: 'Victorinox',
+      id: 1, guid: 'sharpening', clientId: 10, knifeBrand: 'Victorinox',
       receivedAt: new Date('2026-05-01'), status: 'done',
       updatedAt: new Date('2026-05-10'),
       deletedAt: new Date('2026-05-10'),
@@ -677,7 +850,7 @@ describe('mergeBackup', () => {
     const backup = makeValidBackup({
       clients: [client],
       sharpenings: [{
-        id: 1, clientId: 10, knifeBrand: 'Victorinox PRO',
+        id: 1, guid: 'sharpening', clientId: 10, knifeBrand: 'Victorinox PRO',
         receivedAt: new Date('2026-05-01'), status: 'done',
         updatedAt: new Date('2026-05-20'),
       }],
@@ -694,14 +867,14 @@ describe('mergeBackup', () => {
     // Если на обоих устройствах запись в корзине, последнее удаление выигрывает —
     // например, может смениться deletedBatchId на более позднем удалении.
     await db.clients.add({
-      id: 1, name: 'X', isSelf: false, createdAt: new Date(),
+      id: 1, guid: 'client', name: 'X', isSelf: false, createdAt: new Date(),
       updatedAt: new Date('2026-05-10'),
       deletedAt: new Date('2026-05-10'),
       deletedBatchId: 'b-old',
     })
     const backup = makeValidBackup({
       clients: [{
-        id: 1, name: 'X', isSelf: false, createdAt: new Date(),
+        id: 1, guid: 'client', name: 'X', isSelf: false, createdAt: new Date(),
         updatedAt: new Date('2026-05-15'),
         deletedAt: new Date('2026-05-15'),
         deletedBatchId: 'b-new',
@@ -772,17 +945,65 @@ describe('getOPFSBackupMeta', () => {
     expect(meta).toBeNull()
   })
 
-  it('возвращает { date, size } после записи бэкапа', async () => {
+  it('изолирует актуальную копию смешанной базы от записей старого Service Worker', async () => {
     const root = mockOPFS()
+    const db = makeDB(12)
+    try {
+      await db.clients.add({ id: 1, name: 'Я', isSelf: true, createdAt: new Date() })
+      const base = { clientId: 1, knifeBrand: 'Тест', receivedAt: new Date(), status: 'done' as const }
+      const embedded = { ...base, id: 2, photosBefore: ['old-before'] }
+      const moved: StoredSharpening = { ...base, id: 3, photoCounts: { photosAfter: 1 } }
+      await db.sharpenings.bulkAdd([embedded, moved])
+      await db.table(SHARPENING_PHOTOS_STORE).add({ sharpeningId: 3, group: 'photosAfter', position: 0, value: 'new-after' })
+
+      const expected = [embedded, { ...base, id: 3, photosAfter: ['new-after'] }]
+      const manual = await exportBackup(db)
+      expect(manual.data.sharpenings).toEqual(expected)
+      await performOPFSBackup(db)
+      expect((await readOPFSBackup())?.data.sharpenings).toEqual(expected)
+
+      const malformed = ['old-before', null] as unknown as string[]
+      await db.sharpenings.update(2, { photosBefore: malformed })
+      await expect(performOPFSBackup(db)).rejects.toThrow('Invalid sharpening photo array')
+      await expect(readAutoBackupFromIDB(db.backendDB())).rejects.toThrow('Invalid sharpening photo array')
+      expect((await db.sharpenings.get(2))?.photosBefore).toEqual(malformed)
+      expect((await readOPFSBackup())?.data.sharpenings).toEqual(expected)
+
+      // Старый worker считал только исходные таблицы и публиковал слоты в корне.
+      const incomplete = makeValidBackup({ ...manual.data, sharpenings: [embedded, { ...base, id: 3 }] })
+      for (let i = 0; i < 3; i++) {
+        await commitOPFSBackup(root as unknown as FileSystemDirectoryHandle, new Blob([JSON.stringify(incomplete)]))
+      }
+      expect((await readOPFSBackup())?.data.sharpenings).toEqual(expected)
+
+      const [protectedRoot] = root.directories.values()
+      for (const name of protectedRoot.files.keys()) {
+        if (name.endsWith('.commit')) await protectedRoot.removeEntry(name)
+      }
+      expect(await readOPFSBackup()).toBeNull()
+      expect(await getOPFSBackupMeta()).toBeNull()
+
+      root.directories.clear()
+      expect(await readOPFSBackup(11)).not.toBeNull()
+      expect(await readOPFSBackup()).toBeNull()
+      expect(await getOPFSBackupMeta()).toBeNull()
+
+      vi.spyOn(root, 'getDirectoryHandle').mockRejectedValue(new DOMException('Denied', 'NotAllowedError'))
+      expect(await readOPFSBackup()).toBeNull()
+      expect(await getOPFSBackupMeta()).toBeNull()
+    } finally {
+      await db.delete()
+    }
+  })
+
+  it('возвращает { date, size } после записи бэкапа', async () => {
+    mockOPFS()
     const db = makeDB(); await db.open()
     await db.clients.add({ name: 'Я', isSelf: true, createdAt: new Date() })
     await performOPFSBackup(db)
     db.close(); await db.delete()
 
-    const handle = root.files.get('apptochite-auto.json')!
-    expect(handle).toBeDefined()
-
-    const meta = await getOPFSBackupMeta()
+    const meta = await getOPFSBackupMeta(db.verno)
     expect(meta).not.toBeNull()
     expect(meta!.size).toBeGreaterThan(0)
     expect(meta!.date).toBeInstanceOf(Date)
@@ -796,8 +1017,48 @@ describe('getOPFSBackupMeta', () => {
     handle.getFile = async () => ({ text: async () => '', size: 0, lastModified: Date.now() } as unknown as File)
     root.files.set('apptochite-auto.json', handle)
 
-    const meta = await getOPFSBackupMeta()
+    const meta = await getOPFSBackupMeta(11)
     expect(meta).toBeNull()
+  })
+})
+
+describe('restore and merge with separated photos', () => {
+  it('restores legacy photos, remaps merge collisions and rolls back an invalid replacement', async () => {
+    const db = makeDB(12)
+    const date = new Date('2026-01-03T10:00:00Z')
+    const client = { id: 1, guid: 'self-1', isSelf: true, name: 'Я', createdAt: date }
+    const embedded = {
+      id: 1, guid: 'sh-1', clientId: 1, knifeBrand: 'Тест', receivedAt: date,
+      updatedAt: date, status: 'done' as const, photosBefore: ['a', 'b'], photosAfter: [],
+    }
+    try {
+      await restoreBackup(db, makeValidBackup({ clients: [client], sharpenings: [embedded] }))
+      expect((await exportBackup(db)).data.sharpenings).toEqual([embedded])
+      expect((await db.sharpenings.get(1))?.photosBefore).toBeUndefined()
+
+      const later = new Date('2026-01-04T10:00:00Z')
+      const replacement = { ...embedded, updatedAt: later, photosBefore: ['new'] }
+      const collision = { ...embedded, guid: 'sh-2', photosAfter: ['different'] }
+      await mergeBackup(db, makeValidBackup({ clients: [client], sharpenings: [{ ...replacement, id: 3 }, collision] }))
+      const updated = (await exportBackup(db)).data.sharpenings
+      expect(updated).toEqual([replacement, { ...collision, id: 2 }])
+      expect(await db.table(SHARPENING_PHOTOS_STORE).count()).toBe(4)
+
+      const malformed = { ...embedded, photosBefore: [null] as unknown as string[] }
+      await expect(restoreBackup(db, makeValidBackup({ clients: [client], sharpenings: [malformed] })))
+        .rejects.toThrow('Invalid sharpening photo array')
+      expect((await exportBackup(db)).data.sharpenings).toEqual(updated)
+
+      const restoredBatch = await softDeleteSharpening(db, 2)
+      expect(await db.table(SHARPENING_PHOTOS_STORE).count()).toBe(4)
+      await restoreBatch(db, restoredBatch)
+      expect((await exportBackup(db)).data.sharpenings[1].photosAfter).toEqual(['different'])
+      await purgeBatch(db, await softDeleteSharpening(db, 2))
+      expect(await db.table(SHARPENING_PHOTOS_STORE).count()).toBe(1)
+      expect((await exportBackup(db)).data.sharpenings).toEqual([replacement])
+    } finally {
+      await db.delete()
+    }
   })
 })
 
@@ -818,7 +1079,7 @@ describe('readOPFSBackup', () => {
     await performOPFSBackup(db)
     db.close(); await db.delete()
 
-    const result = await readOPFSBackup()
+    const result = await readOPFSBackup(db.verno)
     expect(result).not.toBeNull()
     expect(isValidBackup(result)).toBe(true)
     expect(result!.data.clients[0].name).toBe('Тест')
@@ -830,7 +1091,7 @@ describe('readOPFSBackup', () => {
     handle.getFile = async () => ({ text: async () => 'not json at all', size: 14, lastModified: Date.now() } as unknown as File)
     root.files.set('apptochite-auto.json', handle)
 
-    expect(await readOPFSBackup()).toBeNull()
+    expect(await readOPFSBackup(11)).toBeNull()
   })
 
   it('возвращает null при файле с невалидной структурой', async () => {
@@ -840,8 +1101,31 @@ describe('readOPFSBackup', () => {
     handle.getFile = async () => ({ text: async () => bad, size: bad.length, lastModified: Date.now() } as unknown as File)
     root.files.set('apptochite-auto.json', handle)
 
-    expect(await readOPFSBackup()).toBeNull()
+    expect(await readOPFSBackup(11)).toBeNull()
   })
+
+  it('reports an ambiguous selected OPFS backup even with an older valid generation', async () => {
+    const root = mockOPFS()
+    const directory = await root.getDirectoryHandle('apptochite-auto-separated-photos', { create: true })
+    const target = directory as unknown as FileSystemDirectoryHandle
+    await commitOPFSBackup(target, new Blob([JSON.stringify(makeValidBackup())]))
+    await commitOPFSBackup(target, new Blob([JSON.stringify(duplicateClientBackup)]))
+    await expect(readOPFSBackup(undefined, true)).rejects.toMatchObject({ reason: 'duplicateId', table: 'clients' })
+    await expect(readOPFSBackup()).resolves.toMatchObject({ data: { clients: [] } })
+  })
+})
+
+it.each([readFolderBackup, readFolderPrevBackup])('%s reports ambiguous folder data', async read => {
+  const db = makeDB()
+  const file = { size: 10, text: async () => JSON.stringify(duplicateClientBackup) }
+  const folder = { queryPermission: async () => 'granted', getFileHandle: async () => ({ getFile: async () => file }) }
+  const settings = vi.spyOn(db.settings, 'get').mockResolvedValue({ key: 'autoBackupFolderHandle', value: folder })
+  try {
+    await expect(read(db, true)).rejects.toMatchObject({ reason: 'duplicateId', table: 'clients' })
+  } finally {
+    settings.mockRestore()
+    await db.delete()
+  }
 })
 
 // ─── performOPFSBackup ───────────────────────────────────────────────────────
@@ -852,11 +1136,158 @@ describe('performOPFSBackup', () => {
   beforeEach(async () => { db = makeDB(); await db.open() })
   afterEach(async () => { vi.unstubAllGlobals(); db.close(); await db.delete() })
 
-  it('записывает apptochite-auto.json с валидным содержимым', async () => {
+  it('фоновый снимок читает связанные таблицы в одной транзакции и пропускает базу без живых клиентов', async () => {
+    const now = new Date()
+    const clientId = await db.clients.add({ name: 'Я', isSelf: true, createdAt: now })
+    const id = await db.sharpenings.add({
+      clientId, knifeBrand: 'До', receivedAt: now, status: 'done',
+      photosBefore: ['data:image/jpeg;base64,AAAA'],
+    })
+    const original = await exportBackup(db)
+    const reading = readAutoBackupFromIDB(db.backendDB())
+    const updating = db.transaction('rw', db.clients, db.sharpenings, async () => {
+      await db.clients.update(clientId, { deletedAt: now })
+      await db.sharpenings.update(id, { knifeBrand: 'После' })
+    })
+    const file = (await reading)!
+    await updating
+    expect(parseBackup(await file.text()).data).toEqual(original.data)
+    expect(await readAutoBackupFromIDB(db.backendDB())).toBeNull()
+  })
+
+  it.each(['write', 'close', 'size', 'commit'] as const)(
+    'сохраняет подтверждённый снимок при сбое %s и публикует новый при повторе',
+    async (failure) => {
+      const root = mockOPFS()
+      await db.clients.add({ name: 'Я', isSelf: true, createdAt: new Date() })
+      await performOPFSBackup(db)
+      const before = await readOPFSBackup(db.verno)
+      const timestamp = await db.settings.get('lastBackupAt')
+      await db.clients.add({ name: 'Второй', isSelf: false, createdAt: new Date() })
+
+      const name = 'apptochite-auto.json' + (failure === 'commit' ? '.commit' : '')
+      const getHandle = root.getFileHandle.bind(root)
+      const spy = vi.spyOn(root, 'getFileHandle').mockImplementation(async (filename, opts) => {
+        const handle = await getHandle(filename, opts)
+        if (filename === name && opts?.create) {
+          const create = handle.createWritable.bind(handle)
+          vi.spyOn(handle, 'createWritable').mockImplementationOnce(async () => {
+            const writer = await create()
+            if (failure === 'close') {
+              writer.close = async () => { throw new Error('close failed') }
+            } else if (failure === 'write') {
+              writer.write = async () => { throw new DOMException('quota', 'QuotaExceededError') }
+            } else {
+              const write = writer.write.bind(writer)
+              writer.write = async () => write('truncated')
+            }
+            return writer
+          })
+        }
+        return handle
+      })
+
+      await expect(performOPFSBackup(db)).rejects.toThrow()
+      spy.mockRestore()
+      expect(await readOPFSBackup(db.verno)).toEqual(before)
+      expect(await db.settings.get('lastBackupAt')).toEqual(timestamp)
+      await performOPFSBackup(db)
+      expect((await readOPFSBackup(db.verno))?.data.clients.map(c => c.name)).toEqual(['Я', 'Второй'])
+    },
+  )
+
+  it('читает старый файл без указателя и сохраняет его как предыдущий снимок при обновлении', async () => {
+    const root = mockOPFS()
+    await db.clients.add({ name: 'Я', isSelf: true, createdAt: new Date() })
+    const legacy = await root.getFileHandle('apptochite-auto.json', { create: true })
+    const writer = await legacy.createWritable()
+    await writer.write(JSON.stringify(await exportBackup(db)))
+    await writer.close()
+    const before = await readOPFSBackup(db.verno)
+    expect(before?.data.clients).toHaveLength(1)
+
+    await db.clients.add({ name: 'Второй', isSelf: false, createdAt: new Date() })
+    await performOPFSBackup(db)
+    expect((await readOPFSBackup(db.verno))?.data.clients).toHaveLength(2)
+    root.files.delete('apptochite-auto-alt.json')
+    expect(await readOPFSBackup(db.verno)).toEqual(before)
+  })
+
+  it('сериализует одновременные запросы и повторно использует готовый снимок', async () => {
+    const root = mockOPFS()
+    await db.clients.add({ name: 'Я', isSelf: true, createdAt: new Date() })
+    await Promise.all([performOPFSBackup(db), performOPFSBackup(db)])
+    expect(root.files.get('apptochite-auto-alt.json')?.writables).toHaveLength(1)
+    expect((await readOPFSBackup(db.verno))?.data.clients).toHaveLength(1)
+  })
+
+  it('собирает JSON v2 по частям без toArray заточек и восстанавливает его без потерь', async () => {
+    const root = mockOPFS()
+    const date = new Date('2026-03-01T10:00:00Z')
+    await db.clients.put({ id: 8, guid: 'self', name: 'Я 🗡', isSelf: true, createdAt: date })
+    await db.meta.put({ key: 'seedVersion', value: 42 })
+    const photo = 'data:image/jpeg;base64,' + 'A'.repeat(540000)
+    for (const id of [3, 1, 5]) {
+      await db.sharpenings.put({
+        id, guid: 's-' + id, clientId: 8, knifeBrand: 'Тест', status: 'done',
+        receivedAt: date, updatedAt: date, photosBefore: [photo + id], photosAfter: [photo],
+        ...(id === 3 ? { deletedAt: date, deletedBatchId: 'batch' } : {}),
+      })
+    }
+    const original = await exportBackup(db)
+    const readAll = vi.spyOn(db.sharpenings, 'toArray')
+    await performOPFSBackup(db)
+    await performOPFSBackup(db)
+    expect(readAll).not.toHaveBeenCalled()
+    expect(root.files.get('apptochite-auto-alt.json')!.writables).toHaveLength(1)
+    const file = (await readOPFSBackup(db.verno))!
+    expect(file.version).toBe(2)
+    expect(file.data).toEqual(original.data)
+    expect((await db.settings.get('autoBackupOpfsLastSig'))?.value).toMatch(/^content-v1:/)
+    const target = makeDB()
+    try {
+      await restoreBackup(target, file)
+      expect((await exportBackup(target)).data).toEqual(original.data)
+    } finally { target.close(); await target.delete() }
+  })
+
+  it('обновляет OPFS при изменении фотографии без изменения updatedAt, а затем при правке только meta', async () => {
+    mockOPFS()
+    const now = new Date()
+    const clientId = await db.clients.add({ name: 'Я', isSelf: true, createdAt: now })
+    const id = await db.sharpenings.add({
+      clientId, knifeBrand: 'Тест', receivedAt: now, updatedAt: now, status: 'done',
+      photosBefore: ['data:image/jpeg;base64,AAAA'],
+    })
+    await performOPFSBackup(db)
+    await db.sharpenings.update(id, { photosBefore: ['data:image/jpeg;base64,BBBB'] })
+    await performOPFSBackup(db)
+    expect((await readOPFSBackup(db.verno))?.data.sharpenings[0].photosBefore).toEqual(['data:image/jpeg;base64,BBBB'])
+    await db.meta.put({ key: 'seedVersion', value: 42 })
+    await performOPFSBackup(db)
+    expect((await readOPFSBackup(db.verno))?.data.meta).toEqual([{ key: 'seedVersion', value: 42 }])
+  })
+
+  it('не заменяет исправный файл при сбое подготовки нового снимка', async () => {
+    const root = mockOPFS()
+    await db.clients.add({ name: 'Я', isSelf: true, createdAt: new Date() })
+    await performOPFSBackup(db)
+    const file = root.files.get('apptochite-auto-alt.json')!
+    const before = file.lastContent
+    const timestamp = await db.settings.get('lastBackupAt')
+    await db.clients.add({ name: 'Второй', isSelf: false, createdAt: new Date() })
+    vi.spyOn(db.meta, 'each').mockRejectedValueOnce(new Error('read failed'))
+    await expect(performOPFSBackup(db)).rejects.toThrow('read failed')
+    expect(file.lastContent).toBe(before)
+    expect(file.writables).toHaveLength(1)
+    expect(await db.settings.get('lastBackupAt')).toEqual(timestamp)
+  })
+
+  it('записывает apptochite-auto-alt.json с валидным содержимым', async () => {
     const root = mockOPFS()
     await db.clients.add({ name: 'Тест', isSelf: false, createdAt: new Date() })
     await performOPFSBackup(db)
-    const handle = root.files.get('apptochite-auto.json')
+    const handle = root.files.get('apptochite-auto-alt.json')
     expect(handle).toBeDefined()
     const parsed = JSON.parse(handle!.lastContent)
     expect(isValidBackup(parsed)).toBe(true)
@@ -878,11 +1309,11 @@ describe('performOPFSBackup', () => {
     const root = mockOPFS()
     await db.clients.add({ name: 'Я', isSelf: true, createdAt: new Date() })
     await performOPFSBackup(db)
-    root.files.delete('apptochite-auto.json')
+    root.files.delete('apptochite-auto-alt.json')
 
     await performOPFSBackup(db)
 
-    const handle = root.files.get('apptochite-auto.json')
+    const handle = root.files.get('apptochite-auto-alt.json')
     expect(handle).toBeDefined()
     expect(isValidBackup(JSON.parse(handle!.lastContent))).toBe(true)
   })
@@ -892,7 +1323,7 @@ describe('performOPFSBackup', () => {
     await db.clients.add({ name: 'Я', isSelf: true, createdAt: new Date() })
     await performOPFSBackup(db)
 
-    const handle = root.files.get('apptochite-auto.json')!
+    const handle = root.files.get('apptochite-auto-alt.json')!
     const writable = await handle.createWritable()
     await writable.write('{invalid json')
     await writable.close()
@@ -900,14 +1331,14 @@ describe('performOPFSBackup', () => {
     await performOPFSBackup(db)
 
     expect(isValidBackup(JSON.parse(handle.lastContent))).toBe(true)
-    expect(await readOPFSBackup()).not.toBeNull()
+    expect(await readOPFSBackup(db.verno)).not.toBeNull()
   })
 
   it('не перезаписывает корректный файл, если данные не изменились', async () => {
     const root = mockOPFS()
     await db.clients.add({ name: 'Я', isSelf: true, createdAt: new Date() })
     await performOPFSBackup(db)
-    const handle = root.files.get('apptochite-auto.json')!
+    const handle = root.files.get('apptochite-auto-alt.json')!
     const writeCount = handle.writables.length
     const savedContent = handle.lastContent
 
@@ -923,8 +1354,8 @@ describe('performOPFSBackup', () => {
     await db.clients.add({ name: 'Я', isSelf: true, createdAt: new Date() })
     await performOPFSBackup(db)
 
-    const handle = root.files.get('apptochite-auto.json')!
-    const backup = JSON.parse(handle.lastContent, reviveDates) as BackupFile
+    const handle = root.files.get('apptochite-auto-alt.json')!
+    const backup = parseBackup(handle.lastContent)
     expect(isValidBackup(backup)).toBe(true)
 
     const db2 = makeDB()
@@ -947,6 +1378,99 @@ describe('daily backup rotation', () => {
   afterEach(async () => { vi.unstubAllGlobals(); vi.useRealTimers(); db.close(); await db.delete() })
 
   function ymd(d: Date) { return d.toISOString().slice(0, 10) }
+
+  it.each([false, true])('tries the current backup after daily quota failure (current failure: %s)', async failCurrent => {
+    const root = mockOPFS()
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const first = new Date('2026-05-29T10:00:00Z')
+    const previous = new Date('2026-05-30T10:00:00Z')
+    const today = new Date('2026-05-31T10:00:00Z')
+    vi.setSystemTime(first)
+    const clientId = await db.clients.add({ guid: 'self', name: 'Test', isSelf: true, createdAt: first })
+    const id = await db.sharpenings.add({
+      guid: 'active', clientId, knifeBrand: 'Original', status: 'done',
+      receivedAt: first, updatedAt: first, photosBefore: ['data:image/jpeg;base64,AAAA'],
+    })
+    await db.sharpenings.add({
+      guid: 'deleted', clientId, knifeBrand: 'Trash', status: 'done',
+      receivedAt: first, updatedAt: first, deletedAt: first, deletedBatchId: 'batch',
+    })
+    await db.meta.put({ key: 'seedVersion', value: 42 })
+    await performOPFSBackup(db)
+
+    vi.setSystemTime(previous)
+    await db.sharpenings.update(id, { knifeBrand: 'Previous', updatedAt: previous })
+    await performOPFSBackup(db)
+    const oldDaily = await readDailyBackup(db)
+    const oldCurrent = await readOPFSBackup(db.verno)
+    const oldTimestamp = await db.settings.get('lastBackupAt')
+    const oldPointer = root.files.get('apptochite-auto.json.commit')!.lastContent
+
+    vi.setSystemTime(today)
+    await db.sharpenings.update(id, {
+      knifeBrand: 'Fresh', updatedAt: today,
+      photosBefore: ['data:image/jpeg;base64,BBBB', 'data:image/jpeg;base64,CCCC'],
+      photosAfter: ['data:image/jpeg;base64,DDDD', 'data:image/jpeg;base64,EEEE'],
+    })
+    const freshData = (await exportBackup(db)).data
+    const attempts: string[] = []
+    const getHandle = root.getFileHandle.bind(root)
+    const spy = vi.spyOn(root, 'getFileHandle').mockImplementation(async (name, opts) => {
+      const handle = await getHandle(name, opts)
+      if (opts?.create) {
+        attempts.push(name)
+        if (name.startsWith('apptochite-daily-') || (failCurrent && name.endsWith('.commit'))) {
+          const create = handle.createWritable.bind(handle)
+          vi.spyOn(handle, 'createWritable').mockImplementationOnce(async () => {
+            const writer = await create()
+            writer.write = async () => { throw new DOMException('test quota', 'QuotaExceededError') }
+            return writer
+          })
+        }
+      }
+      return handle
+    })
+
+    const attempt = performOPFSBackup(db)
+    if (failCurrent) await expect(attempt).rejects.toMatchObject({ name: 'QuotaExceededError' })
+    else await attempt
+    expect(attempts).toEqual([
+      'apptochite-daily-2026-05-30.json', 'apptochite-auto-alt.json', 'apptochite-auto-alt.json.commit',
+    ])
+    expect(oldDaily).not.toBeNull()
+    expect(await readDailyBackup(db)).toEqual(oldDaily)
+    expect((await db.settings.get('dailyBackupFilename'))?.value).toBe('apptochite-daily-2026-05-29.json')
+    expect(await getOPFSBackupErrors(db)).toEqual({
+      daily: 'QuotaExceededError: test quota',
+      current: failCurrent ? 'QuotaExceededError: test quota' : null,
+    })
+    if (failCurrent) {
+      expect(await readOPFSBackup(db.verno)).toEqual(oldCurrent)
+      expect(root.files.get('apptochite-auto.json.commit')?.lastContent).toBe(oldPointer)
+      expect(await db.settings.get('lastBackupAt')).toEqual(oldTimestamp)
+      expect((await db.settings.get('lastAutoBackupDate'))?.value).toBe(ymd(previous))
+    } else {
+      expect((await readOPFSBackup(db.verno))?.data).toEqual(freshData)
+      expect((await db.settings.get('lastBackupAt'))?.value).toBe(today.toISOString())
+      expect((await db.settings.get('lastAutoBackupDate'))?.value).toBe(ymd(today))
+    }
+
+    spy.mockRestore()
+    db.close()
+    await db.open()
+    await Promise.all([performOPFSBackup(db), performOPFSBackup(db)])
+    expect(await readDailyBackup(db)).toEqual(oldCurrent)
+    expect((await getDailyBackupMeta(db))?.snapshotDate).toBe(ymd(previous))
+    expect(await getOPFSBackupErrors(db)).toEqual({ daily: null, current: null })
+    expect(root.files.has('apptochite-daily-2026-05-29.json')).toBe(false)
+
+    const fresh = (await readOPFSBackup(db.verno))!
+    const restored = makeDB()
+    try {
+      await restoreBackup(restored, fresh)
+      expect((await exportBackup(restored)).data).toEqual(freshData)
+    } finally { restored.close(); await restored.delete() }
+  })
 
   it('первый прогон не создаёт daily (нет ещё auto)', async () => {
     const root = mockOPFS()
@@ -976,7 +1500,7 @@ describe('daily backup rotation', () => {
     // День 1: запустили auto.
     await db.clients.add({ name: 'День1', isSelf: false, createdAt: new Date() })
     await performOPFSBackup(db)
-    const day1AutoContent = root.files.get('apptochite-auto.json')!.lastContent
+    const day1AutoContent = root.files.get('apptochite-auto-alt.json')!.lastContent
 
     // День 2: добавили клиента, запустили auto. Должен появиться daily с датой «День 1».
     vi.setSystemTime(day2)
@@ -999,11 +1523,12 @@ describe('daily backup rotation', () => {
     expect(restored?.data.clients.map(c => c.name)).toEqual(['День1'])
   })
 
-  it('в новый день старый daily заменяется свежим, дубликаты не копятся', async () => {
+  it('заменяет daily только снимком за более свежий день', async () => {
     const root = mockOPFS()
     const day1 = new Date('2026-05-30T10:00:00Z')
     const day2 = new Date('2026-05-31T10:00:00Z')
     const day3 = new Date('2026-06-01T10:00:00Z')
+    const day4 = new Date('2026-06-02T10:00:00Z')
     vi.useFakeTimers({ toFake: ['Date'] })
 
     vi.setSystemTime(day1)
@@ -1014,36 +1539,18 @@ describe('daily backup rotation', () => {
     await performOPFSBackup(db)
     const day2Daily = [...root.files.keys()].filter(n => n.startsWith('apptochite-daily-'))
     expect(day2Daily).toEqual([`apptochite-daily-${ymd(day1)}.json`])
+    expect((await db.settings.get('lastBackupAt'))?.value).toBe(day1.toISOString())
 
     vi.setSystemTime(day3)
     await performOPFSBackup(db)
-    const day3Daily = [...root.files.keys()].filter(n => n.startsWith('apptochite-daily-'))
-    expect(day3Daily).toEqual([`apptochite-daily-${ymd(day2)}.json`])
-  })
+    expect([...root.files.keys()].filter(n => n.startsWith('apptochite-daily-'))).toEqual(day2Daily)
 
-  it('integrity-check проваливается — auto удаляется, lastBackupAt не обновляется', async () => {
-    const root = mockOPFS()
-    await db.clients.add({ name: 'Я', isSelf: true, createdAt: new Date() })
-    // Подменяем createWritable так, чтобы запись auto.json молча провалилась.
-    await performOPFSBackup(db)  // первый успешный
-    const beforeMs = (await db.settings.get('lastBackupAt'))!.value as string
+    await db.clients.add({ name: 'Другой клиент', isSelf: false, createdAt: day3 })
+    await performOPFSBackup(db)
 
-    const autoHandle = root.files.get('apptochite-auto.json')!
-    const origCreateWritable = autoHandle.createWritable.bind(autoHandle)
-    autoHandle.createWritable = async () => {
-      const w = await origCreateWritable()
-      // ломаем содержимое: пишем заведомо невалидный JSON
-      const origWrite = w.write.bind(w)
-      w.write = async () => { await origWrite('}{not json') }
-      return w
-    }
-
-    // Данные должны реально измениться — иначе сигнатура совпадёт с прошлой
-    // записью и performOPFSBackup пропустит запись файла целиком (см. гейт выше).
-    await db.clients.add({ name: 'Второй', isSelf: false, createdAt: new Date() })
-    await expect(performOPFSBackup(db)).rejects.toThrow(/integrity/)
-    expect(root.files.has('apptochite-auto.json')).toBe(false)
-    const after = (await db.settings.get('lastBackupAt'))!.value as string
-    expect(after).toBe(beforeMs)
+    vi.setSystemTime(day4)
+    await performOPFSBackup(db)
+    const day4Daily = [...root.files.keys()].filter(n => n.startsWith('apptochite-daily-'))
+    expect(day4Daily).toEqual([`apptochite-daily-${ymd(day3)}.json`])
   })
 })

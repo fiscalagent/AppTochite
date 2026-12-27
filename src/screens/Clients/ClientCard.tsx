@@ -5,6 +5,7 @@ import { useLiveQuery } from 'dexie-react-hooks'
 import { db } from '../../db/instance'
 import Avatar from '../../components/Avatar/Avatar'
 import StatusPill from '../../components/StatusPill/StatusPill'
+import SharpeningThumbnail from '../../components/SharpeningThumbnail/SharpeningThumbnail'
 import ConfirmModal from '../../components/ConfirmModal/ConfirmModal'
 import PhotoSourceSheet from '../../components/PhotoSourceSheet/PhotoSourceSheet'
 import PhotoLightbox from '../../components/PhotoLightbox/PhotoLightbox'
@@ -182,6 +183,9 @@ function ClientCardContent() {
                   <div className={s.sharpeningMeta}>{formatDate(sh.receivedAt, locale)}</div>
                 </div>
                 {sh.thumb && <img src={sh.thumb} className={s.thumb} alt="" loading="lazy" decoding="async" />}
+                {!sh.thumb && sh.thumbGroup && sh.id !== undefined && (
+                  <SharpeningThumbnail id={sh.id} group={sh.thumbGroup} className={s.thumb} />
+                )}
                 <div className={s.sharpeningRight}>
                   {sh.price != null && (
                     <span className={s.price}>{fmtMoney(locale, sh.price)}</span>

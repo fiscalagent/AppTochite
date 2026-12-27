@@ -82,6 +82,13 @@
   font-size: 14px;
 }
 
+.newYearSprig {
+  align-self: center;
+  width: min(100%, 14rem);
+  height: auto;
+  pointer-events: none;
+}
+
 .searchWrap {
   position: relative;
 }

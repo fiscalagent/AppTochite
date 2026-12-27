@@ -7,6 +7,11 @@ import { queryDirectoryPermission, requestDirectoryPermission, pickDirectory } f
 import { normSteel } from './steelMatch'
 import { uuid } from './uuid'
 import { track } from '../services/analytics'
+import { commitOPFSBackup, openOPFSBackupDirectory, getCommittedOPFSFile, getOPFSBackupDirectory, OPFSVerificationError, readCommittedOPFSFiles, withOPFSBackupLock, writeOPFSFile, type OPFSSlotFailure } from './opfsBackupFile'
+import { AUTO_BACKUP_STORES, createAutoBackupSnapshot } from './autoBackupSnapshot'
+import { CURRENT_SCHEMA_VERSION } from '../db/db'
+import { assembleSharpeningPhotos, getSharpeningPhotoTable, photosForSharpening, SHARPENING_PHOTOS_SCHEMA_VERSION, writeSharpening, type SharpeningPhoto, type StoredSharpening } from '../db/sharpeningPhotos'
+import { BackupValidationError, getUnlinkedSharpenings, parseBackup, validateBackup } from './backupImport'
 
 function normalizeStoneFromBackup(raw: Stone): Stone {
   if (raw.gritSource != null) return raw
@@ -66,33 +71,95 @@ export function localDayStr(): string {
   return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`
 }
 
-// Лёгкая сигнатура содержимого: количество записей + максимальный updatedAt + сумма id
-// по каждой таблице. updatedAt бампится при любом create/update/delete/restore,
-// поэтому сигнатура ловит любые изменения, не сериализуя фото повторно. idSum ловит
-// замену записи (delete+add) при неизменных count и max updatedAt: набор id меняется.
-export function dataSignature(data: BackupFile['data']): string {
-  const sig = (arr: { id?: number; updatedAt?: Date }[]) => {
-    let max = 0
-    let idSum = 0
-    for (const r of arr) {
-      const ts = r.updatedAt ? new Date(r.updatedAt).getTime() : 0
-      if (ts > max) max = ts
-      idSum += r.id ?? 0
-    }
-    return `${arr.length}:${max}:${idSum}`
+
+async function forEachBackupSharpening(
+  database: AppTochiteDB,
+  photoTable: Table<SharpeningPhoto> | undefined,
+  consumeRow: (row: Sharpening, photoCount: number) => void,
+) {
+  if (!photoTable) {
+    await database.sharpenings.each(row => consumeRow(row, 0))
+    return
   }
-  return [data.clients, data.sharpenings, data.stones, data.steels, data.knives]
-    .map(sig)
-    .join('|')
+  // Тот же порядок, что у each(). Ограничиваем чтение старых строк со встроенными фото.
+  let afterId = -Infinity
+  for (;;) {
+    const batch = await database.sharpenings.where(':id').above(afterId).limit(8).toArray()
+    if (!batch.length) return
+    for (const row of batch as StoredSharpening[]) {
+      if (row.id === undefined) throw new Error('Sharpening has no local ID')
+      const photos = await photosForSharpening(photoTable, row.id).toArray()
+      consumeRow(assembleSharpeningPhotos(row, photos), photos.length)
+      afterId = row.id
+    }
+  }
 }
 
-const OPFS_FILENAME = 'apptochite-auto.json'
+// Внутри транзакции ждём только Dexie и сериализуем по одной записи.
+async function scanAutoBackup(db: AppTochiteDB, encode: boolean) {
+  const photoTable = getSharpeningPhotoTable(db)
+  const tables = AUTO_BACKUP_STORES.map(name => db[name])
+  return db.transaction('r', photoTable ? [...tables, photoTable] : tables, async () => {
+    const snapshot = createAutoBackupSnapshot(encode, true)
+    for (const name of AUTO_BACKUP_STORES) {
+      snapshot.start(name)
+      if (name === 'sharpenings') await forEachBackupSharpening(db, photoTable, snapshot.sharpening)
+      else await db[name].each(snapshot.row)
+      if (snapshot.end() && name === 'clients') return null
+    }
+    return snapshot.finish()
+  })
+}
+
+const externalScans = {
+  check: new WeakMap<AppTochiteDB, ReturnType<typeof scanAutoBackup>>(),
+  encode: new WeakMap<AppTochiteDB, ReturnType<typeof scanAutoBackup>>(),
+}
+
+function scanExternalBackup(database: AppTochiteDB, encode: boolean) {
+  const scans = encode ? externalScans.encode : externalScans.check
+  const running = scans.get(database)
+  if (running) return running
+  const scan = scanAutoBackup(database, encode).finally(() => scans.delete(database))
+  scans.set(database, scan)
+  return scan
+}
+
+export async function getExternalBackupSnapshot(database: AppTochiteDB, signatureKey?: string) {
+  if (signatureKey) {
+    const saved = (await database.settings.get(signatureKey))?.value
+    // A legacy signature cannot confirm that the contents match.
+    if (typeof saved === 'string' && saved.startsWith('content-v1:')) {
+      const current = await scanExternalBackup(database, false)
+      if (!current) return null
+      if (current.signature === saved) return undefined
+    }
+  }
+  const snapshot = await scanExternalBackup(database, true)
+  return snapshot?.file ? { file: snapshot.file, signature: snapshot.signature } : null
+}
+
+type ExternalBackupSnapshot = NonNullable<Awaited<ReturnType<typeof getExternalBackupSnapshot>>>
+const pendingExternalWrites = new Map<string, Promise<unknown>>()
+
+export function withExternalBackupLock<T>(database: AppTochiteDB, channel: string, task: () => Promise<T>): Promise<T> {
+  const name = `apptochite-backup:${database.name}:${channel}`
+  if (navigator.locks) return navigator.locks.request(name, task)
+  const write = (pendingExternalWrites.get(name) ?? Promise.resolve()).catch(() => {}).then(task)
+  pendingExternalWrites.set(name, write)
+  return write.finally(() => {
+    if (pendingExternalWrites.get(name) === write) pendingExternalWrites.delete(name)
+  })
+}
+
 const OPFS_LAST_SIG_KEY = 'autoBackupOpfsLastSig' // сигнатура данных последней записи в OPFS
 const OPFS_LAST_SIZE_KEY = 'autoBackupOpfsLastSize'
 const OPFS_LAST_MODIFIED_KEY = 'autoBackupOpfsLastModified'
 const DAILY_PREFIX = 'apptochite-daily-'
 const DAILY_FILENAME_KEY = 'dailyBackupFilename'
 const LAST_AUTO_DATE_KEY = 'lastAutoBackupDate'
+const OPFS_DAILY_ERROR_KEY = 'autoBackupOpfsDailyError'
+const OPFS_CURRENT_ERROR_KEY = 'autoBackupOpfsCurrentError'
 
 function ymd(date: Date): string {
   return date.toISOString().slice(0, 10)
@@ -120,67 +187,31 @@ async function setDailyFilename(database: AppTochiteDB, name: string): Promise<v
 async function rotateDailyIfNeeded(
   root: FileSystemDirectoryHandle,
   database: AppTochiteDB,
-): Promise<void> {
+  autoDirectory: FileSystemDirectoryHandle,
+): Promise<boolean> {
   const today = ymd(new Date())
-  const lastAutoEntry = await database.settings.get(LAST_AUTO_DATE_KEY)
-  const lastAutoDate = lastAutoEntry ? (lastAutoEntry.value as string) : null
-  if (lastAutoDate == null || lastAutoDate >= today) return
-
-  let autoContent: string | null = null
-  try {
-    const autoHandle = await root.getFileHandle(OPFS_FILENAME)
-    const file = await autoHandle.getFile()
-    if (file.size > 0) autoContent = await file.text()
-  } catch {
-    return
-  }
-  if (!autoContent) return
-
-  const newName = dailyFilename(lastAutoDate)
-  const newHandle = await root.getFileHandle(newName, { create: true })
-  const writable = await newHandle.createWritable()
-  await writable.write(autoContent)
-  await writable.close()
-
   const currentName = await getDailyFilename(database)
-  if (currentName && currentName !== newName) {
-    try { await root.removeEntry(currentName) } catch { /* already gone */ }
+  const currentDay = currentName ? parseDailyDate(currentName) : null
+  for await (const autoContent of readCommittedOPFSFiles(autoDirectory)) {
+    // После частичного успеха снимок нужного дня может остаться в предыдущем слоте.
+    const snapshotDay = ymd(new Date(autoContent.lastModified))
+    if (snapshotDay >= today || (currentDay && snapshotDay <= currentDay)) continue
+    const newName = dailyFilename(snapshotDay)
+    await writeOPFSFile(root, newName, autoContent)
+    await setDailyFilename(database, newName)
+    if (currentName && currentDay) {
+      try { await root.removeEntry(currentName) } catch { /* Новая копия уже подтверждена. */ }
+    }
+    return true
   }
-  await setDailyFilename(database, newName)
-}
-
-// Раньше здесь был file.text() + JSON.parse всего файла заново — та же по
-// стоимости работа, что и сама запись (JSON.stringify), просто чтобы
-// убедиться, что запись не оборвалась. Реалистичный сбой — обрыв/усечение
-// записи (не хватило места, процесс убит на середине), а не побитовая порча
-// при неизменной длине, поэтому дешёвого сравнения байтового размера
-// достаточно: writable.write(json) кодирует ту же UTF-8 строку, что мы уже
-// отдаём сюда, и итоговый размер файла должен совпасть с её размером в байтах.
-async function verifyAutoBackup(
-  root: FileSystemDirectoryHandle,
-  expectedJson: string,
-): Promise<{ size: number; lastModified: number } | null> {
-  try {
-    const handle = await root.getFileHandle(OPFS_FILENAME)
-    const file = await handle.getFile()
-    if (file.size !== new Blob([expectedJson]).size) return null
-    return { size: file.size, lastModified: file.lastModified }
-  } catch {
-    return null
-  }
+  return false
 }
 
 async function getAutoBackupFileStamp(
   root: FileSystemDirectoryHandle,
 ): Promise<{ size: number; lastModified: number } | null> {
-  try {
-    const handle = await root.getFileHandle(OPFS_FILENAME)
-    const file = await handle.getFile()
-    if (file.size === 0) return null
-    return { size: file.size, lastModified: file.lastModified }
-  } catch {
-    return null
-  }
+  const file = await getCommittedOPFSFile(root)
+  return file && { size: file.size, lastModified: file.lastModified }
 }
 
 // ─── Folder backup (File System Access API) ──────────────────────────────────
@@ -242,65 +273,52 @@ export async function getFolderBackupMeta(database: AppTochiteDB): Promise<Folde
   }
 }
 
-// Пишет уже готовый backup в папку. Валидность проверяет вызывающий код
-// (для дневного гейта/сигнатуры backup всё равно нужен заранее), здесь —
-// последняя защита от перезаписи пустой базой (очистка Chrome).
-async function writeFolderFile(handle: FileSystemDirectoryHandle, database: AppTochiteDB, backup: BackupFile): Promise<void> {
-  // Клиент «Я» всегда присутствует — его отсутствие означает потерю данных.
-  if (!isValidBackup(backup) || backup.data.clients.length === 0) {
-    throw new Error('folder backup aborted: DB appears empty')
+async function writeFolderBlob(handle: FileSystemDirectoryHandle, name: string, file: Blob): Promise<void> {
+  const target = await handle.getFileHandle(name, { create: true })
+  const writable = await target.createWritable()
+  try {
+    await writable.write(file)
+    await writable.close()
+  } catch (error) {
+    try { await writable.abort() } catch { /* поток уже закрыт или прерван */ }
+    throw error
+  }
+}
+
+async function writeFolderFile(
+  handle: FileSystemDirectoryHandle, database: AppTochiteDB, snapshot: ExternalBackupSnapshot,
+): Promise<void> {
+  let current: FileSystemFileHandle | undefined
+  try {
+    current = await handle.getFileHandle(FOLDER_FILENAME)
+  } catch (error) {
+    if (!(error instanceof DOMException && error.name === 'NotFoundError')) throw error
+  }
+  if (current) {
+    const file = await current.getFile()
+    if (file.size > 0) await writeFolderBlob(handle, FOLDER_FILENAME_PREV, file)
   }
 
-  const json = JSON.stringify(backup)
-
-  // Ротация: текущий файл → prev перед перезаписью.
-  try {
-    const curHandle = await handle.getFileHandle(FOLDER_FILENAME)
-    const curFile = await curHandle.getFile()
-    if (curFile.size > 0) {
-      const prevHandle = await handle.getFileHandle(FOLDER_FILENAME_PREV, { create: true })
-      const prevWritable = await prevHandle.createWritable()
-      await prevWritable.write(await curFile.text())
-      await prevWritable.close()
-    }
-  } catch { /* первый бэкап — prev ещё нет */ }
-
-  const fileHandle = await handle.getFileHandle(FOLDER_FILENAME, { create: true })
-  const writable = await fileHandle.createWritable()
-  await writable.write(json)
-  await writable.close()
-  await database.settings.bulkPut([
-    { key: FOLDER_LAST_AT_KEY, value: new Date().toISOString() },
-    { key: FOLDER_LAST_SIG_KEY, value: dataSignature(backup.data) },
-  ])
-  await updateLastBackupAt(database)
+  await writeFolderBlob(handle, FOLDER_FILENAME, snapshot.file)
+  const savedAt = new Date().toISOString()
+  await database.transaction('rw', database.settings, () => database.settings.bulkPut([
+    { key: FOLDER_LAST_AT_KEY, value: savedAt },
+    { key: FOLDER_LAST_SIG_KEY, value: snapshot.signature },
+    { key: 'lastBackupAt', value: savedAt },
+  ]))
   writeSentinel(database).catch(() => {})
 }
 
-// Авто-бэкап в папку (без жеста). Та же политика, что у облака
-// (см. performCloudBackup) — гейт на запись СИГНАТУРА данных, а не календарный
-// день. Раньше был дневной гейт (раз в сутки), но он терял правки того же дня:
-// если первая проверка дня прошла на неизменных данных, добавленное позже до
-// завтра в папку не попадало («добавил сегодня — авто не сохранило»); тот же
-// баг был найден и исправлен для папочного авто-бэкапа в APK, см.
-// `performNativeFolderBackup` в nativeFolderBackup.ts. Дневной гейт заводили
-// ради экономии тяжёлого exportBackup, но экономии не было: exportBackup всё
-// равно выполняется на каждом фокусе в performOPFSBackup. Поэтому пишем при
-// любом изменении данных; сигнатура не даёт переписывать одно и то же.
-// Ручная запись («Сохранить сейчас») сигнатуру не проверяет — пишет всегда.
 export async function performFolderBackup(database: AppTochiteDB): Promise<void> {
-  const entry = await database.settings.get(FOLDER_HANDLE_KEY)
-  if (!entry) return
-  const handle = entry.value as FileSystemDirectoryHandle
-  if (await queryDirectoryPermission(handle) !== 'granted') return
+  await withExternalBackupLock(database, 'folder', async () => {
+    const entry = await database.settings.get(FOLDER_HANDLE_KEY)
+    if (!entry) return
+    const handle = entry.value as FileSystemDirectoryHandle
+    if (await queryDirectoryPermission(handle) !== 'granted') return
 
-  const backup = await exportBackup(database)
-  if (!isValidBackup(backup) || backup.data.clients.length === 0) return
-
-  const sigEntry = await database.settings.get(FOLDER_LAST_SIG_KEY)
-  if (dataSignature(backup.data) === sigEntry?.value) return // ничего не изменилось
-
-  await writeFolderFile(handle, database, backup)
+    const snapshot = await getExternalBackupSnapshot(database, FOLDER_LAST_SIG_KEY)
+    if (snapshot) await writeFolderFile(handle, database, snapshot)
+  })
 }
 
 // Вызывается по кнопке (есть жест) — может показать диалог разрешения.
@@ -314,8 +332,12 @@ export async function saveFolderBackupNow(database: AppTochiteDB): Promise<'ok' 
   if (perm !== 'granted') perm = await requestDirectoryPermission(handle)
   if (perm !== 'granted') return 'no-permission'
   try {
-    await writeFolderFile(handle, database, await exportBackup(database))
-    return 'ok'
+    return await withExternalBackupLock(database, 'folder', async () => {
+      const snapshot = await getExternalBackupSnapshot(database)
+      if (!snapshot) return 'error'
+      await writeFolderFile(handle, database, snapshot)
+      return 'ok'
+    })
   } catch {
     return 'error'
   }
@@ -328,18 +350,21 @@ export async function pickAndConnectFolder(database: AppTochiteDB): Promise<Fold
   // Только подключаем папку — не пишем (handle получен с доступом read).
   // Первую запись делает «Сохранить сейчас»: там requestPermission(readwrite)
   // в свежем жесте надёжно выдаёт доступ на запись.
-  await database.settings.put({ key: FOLDER_HANDLE_KEY, value: handle })
+  await withExternalBackupLock(database, 'folder', () => database.transaction('rw', database.settings, async () => {
+    await database.settings.put({ key: FOLDER_HANDLE_KEY, value: handle })
+    await database.settings.bulkDelete([FOLDER_LAST_AT_KEY, FOLDER_LAST_SIG_KEY])
+  }))
   try { localStorage.setItem(FOLDER_NAME_LS_KEY, handle.name) } catch { /* silent */ }
   enablePeriodicSync().catch(() => {})
   return { folderName: handle.name, lastAt: null }
 }
 
 export async function disconnectFolder(database: AppTochiteDB): Promise<void> {
-  await database.settings.bulkDelete([
+  await withExternalBackupLock(database, 'folder', () => database.settings.bulkDelete([
     FOLDER_HANDLE_KEY,
     FOLDER_LAST_AT_KEY,
     FOLDER_LAST_SIG_KEY,        // иначе при переподключении сигнатура была бы устаревшей
-  ])
+  ]))
   try { localStorage.removeItem(FOLDER_NAME_LS_KEY) } catch { /* silent */ }
 }
 
@@ -373,30 +398,34 @@ export async function getFolderPrevMeta(database: AppTochiteDB): Promise<FolderP
   } catch { return null }
 }
 
-export async function readFolderPrevBackup(database: AppTochiteDB): Promise<BackupFile | null> {
+export async function readFolderPrevBackup(database: AppTochiteDB, reportInvalid = false): Promise<BackupFile | null> {
   try {
     const handle = await getFolderHandleForRead(database, true)
     if (!handle) return null
     const fh = await handle.getFileHandle(FOLDER_FILENAME_PREV)
     const file = await fh.getFile()
     if (file.size === 0) return null
-    const parsed = JSON.parse(await file.text(), reviveDates)
-    return isValidBackup(parsed) ? parsed : null
-  } catch { return null }
+    return parseBackup(await file.text(), true)
+  } catch (error) {
+    if (reportInvalid && error instanceof BackupValidationError) throw error
+    return null
+  }
 }
 
 // Чтение текущего файла из подключённой папки — для прямого «Восстановить из папки».
 // Вызывается под тапом пользователя → можно повысить разрешение (interactive=true).
-export async function readFolderBackup(database: AppTochiteDB): Promise<BackupFile | null> {
+export async function readFolderBackup(database: AppTochiteDB, reportInvalid = false): Promise<BackupFile | null> {
   try {
     const handle = await getFolderHandleForRead(database, true)
     if (!handle) return null
     const fh = await handle.getFileHandle(FOLDER_FILENAME)
     const file = await fh.getFile()
     if (file.size === 0) return null
-    const parsed = JSON.parse(await file.text(), reviveDates)
-    return isValidBackup(parsed) ? parsed : null
-  } catch { return null }
+    return parseBackup(await file.text(), true)
+  } catch (error) {
+    if (reportInvalid && error instanceof BackupValidationError) throw error
+    return null
+  }
 }
 
 export async function checkOPFSIntegrity(): Promise<boolean> {
@@ -405,44 +434,130 @@ export async function checkOPFSIntegrity(): Promise<boolean> {
 }
 
 // ─── Pre-restore snapshot ────────────────────────────────────────────────────
-// Создаётся перед любым restore/merge: если восстановление прошло неудачно,
-// пользователь может откатиться к этому снапшоту через BK-1.
-
 const PRE_RESTORE_FILENAME = 'apptochite-before-restore.json'
-
-export async function createPreRestoreSnapshot(database: AppTochiteDB): Promise<void> {
-  try {
-    const backup = await exportBackup(database)
-    if (!isValidBackup(backup) || backup.data.clients.length === 0) return
-    const root = await navigator.storage.getDirectory()
-    const fh = await root.getFileHandle(PRE_RESTORE_FILENAME, { create: true })
-    const w = await fh.createWritable()
-    await w.write(JSON.stringify(backup))
-    await w.close()
-  } catch { /* silent — не блокируем restore */ }
-}
+const PRE_RESTORE_DIRECTORY = 'apptochite-recovery-points'
 
 export interface PreRestoreSnapshotMeta { date: Date; size: number }
 
-export async function getPreRestoreSnapshotMeta(): Promise<PreRestoreSnapshotMeta | null> {
-  try {
-    const root = await navigator.storage.getDirectory()
-    const fh = await root.getFileHandle(PRE_RESTORE_FILENAME)
-    const file = await fh.getFile()
-    if (file.size === 0) return null
-    return { date: new Date(file.lastModified), size: file.size }
-  } catch { return null }
+type PreRestoreSnapshot =
+  | { status: 'created'; meta: PreRestoreSnapshotMeta; checkCurrent: () => Promise<void> }
+  | { status: 'empty'; checkCurrent: () => Promise<void> }
+  | { status: 'error'; reason: 'unavailable' | 'space' | 'verification' | 'write' }
+
+export class StaleRecoveryPointError extends Error {}
+
+function backupTables(database: AppTochiteDB, photoTable = getSharpeningPhotoTable(database)) {
+  const tables = AUTO_BACKUP_STORES.map(name => database[name])
+  return photoTable ? [...tables, photoTable] : tables
 }
 
-export async function readPreRestoreSnapshot(): Promise<BackupFile | null> {
+export async function createPreRestoreSnapshot(database: AppTochiteDB): Promise<PreRestoreSnapshot> {
+  let reason: Extract<PreRestoreSnapshot, { status: 'error' }>['reason'] = 'verification'
   try {
-    const root = await navigator.storage.getDirectory()
-    const fh = await root.getFileHandle(PRE_RESTORE_FILENAME)
-    const file = await fh.getFile()
-    if (file.size === 0) return null
-    const parsed = JSON.parse(await file.text(), reviveDates)
-    return isValidBackup(parsed) ? parsed : null
-  } catch { return null }
+    return await withOPFSBackupLock(async () => {
+      const photoTable = getSharpeningPhotoTable(database)
+      const backup = await database.transaction('r', backupTables(database, photoTable), () =>
+        readBackupData(database, photoTable, true))
+      // Проверка вызывается внутри той же транзакции, которая меняет эти таблицы.
+      async function checkCurrent() {
+        for (const name of AUTO_BACKUP_STORES) {
+          const expected = backup.data[name] ?? []
+          let index = 0
+          let photoCount = 0
+          let matches = true
+          const compare = (row: unknown, count = 0) => {
+            try {
+              matches &&= index < expected.length && JSON.stringify(row) === JSON.stringify(expected[index])
+            } catch {
+              matches = false
+            }
+            index++
+            photoCount += count
+          }
+          if (name === 'sharpenings') {
+            try {
+              await forEachBackupSharpening(database, photoTable, compare)
+            } catch (error) {
+              throw new StaleRecoveryPointError('Could not verify current sharpenings', { cause: error })
+            }
+            if (photoTable && await photoTable.count() !== photoCount) throw new StaleRecoveryPointError()
+          } else {
+            await database[name].each(row => compare(row))
+          }
+          if (!matches || index !== expected.length) throw new StaleRecoveryPointError()
+        }
+      }
+
+      if (AUTO_BACKUP_STORES.every(name => !backup.data[name]?.length)) return { status: 'empty', checkCurrent }
+      validateBackup(backup)
+      const encoder = createAutoBackupSnapshot(true, false)
+      for (const name of AUTO_BACKUP_STORES) {
+        encoder.start(name)
+        backup.data[name]?.forEach(encoder.row)
+        encoder.end()
+      }
+      const file = encoder.finish().file!
+      reason = 'unavailable'
+      const root = await navigator.storage.getDirectory()
+      const directory = await root.getDirectoryHandle(PRE_RESTORE_DIRECTORY, { create: true })
+      reason = 'write'
+      const stamp = await commitOPFSBackup(directory, file, { allowLegacy: false, verifyContents: true })
+      return { status: 'created', meta: { date: new Date(stamp.lastModified), size: stamp.size }, checkCurrent }
+    })
+  } catch (error) {
+    if (error instanceof OPFSVerificationError) reason = 'verification'
+    if ((error instanceof Error || error instanceof DOMException) && error.name === 'QuotaExceededError') reason = 'space'
+    return { status: 'error', reason }
+  }
+}
+
+type PreRestoreReadFailure = OPFSSlotFailure | 'missing' | 'storage'
+
+async function* preRestoreFiles(onSkipped: (reason: OPFSSlotFailure) => void) {
+  const root = await navigator.storage.getDirectory()
+  let directory: FileSystemDirectoryHandle | undefined
+  try {
+    directory = await root.getDirectoryHandle(PRE_RESTORE_DIRECTORY)
+  } catch (error) {
+    if (!(error instanceof DOMException) || error.name !== 'NotFoundError') throw error
+  }
+  if (directory) yield* readCommittedOPFSFiles(directory, false, onSkipped)
+  try {
+    const legacy = await (await root.getFileHandle(PRE_RESTORE_FILENAME)).getFile()
+    if (legacy.size) yield legacy
+    else onSkipped('invalid')
+  } catch (error) {
+    if (!(error instanceof DOMException) || error.name !== 'NotFoundError') onSkipped('unreadable')
+  }
+}
+
+type PreRestoreReadResult<T> =
+  | ({ status: 'opened'; meta: PreRestoreSnapshotMeta; fallback: OPFSSlotFailure | null } & T)
+  | { status: 'error'; reason: PreRestoreReadFailure }
+
+async function scanPreRestoreFiles<T>(open: (file: File) => T | Promise<T>): Promise<PreRestoreReadResult<T>> {
+  let fallback: OPFSSlotFailure | null = null
+  const onSkipped = (reason: OPFSSlotFailure) => { fallback ??= reason }
+  try {
+    for await (const file of preRestoreFiles(onSkipped)) {
+      try {
+        return { status: 'opened', meta: { date: new Date(file.lastModified), size: file.size }, fallback, ...await open(file) }
+      } catch (error) {
+        onSkipped(error instanceof BackupValidationError ? 'invalid' : 'unreadable')
+      }
+    }
+  } catch {
+    return { status: 'error', reason: 'storage' }
+  }
+  return { status: 'error', reason: fallback ?? 'missing' }
+}
+
+export function readPreRestoreSnapshot() {
+  return scanPreRestoreFiles(async file => ({ backup: parseBackup(await file.text()) }))
+}
+
+export function getPreRestoreSnapshotMeta() {
+  return scanPreRestoreFiles(() => ({}))
 }
 
 // ─── Heal folder backup ───────────────────────────────────────────────────────
@@ -451,19 +566,21 @@ export async function readPreRestoreSnapshot(): Promise<BackupFile | null> {
 
 export async function healFolderBackupIfNeeded(database: AppTochiteDB): Promise<void> {
   try {
-    const entry = await database.settings.get(FOLDER_HANDLE_KEY)
-    if (!entry) return
-    const handle = entry.value as FileSystemDirectoryHandle
-    const perm = await queryDirectoryPermission(handle)
-    if (perm !== 'granted') return
-    try {
-      const fh = await handle.getFileHandle(FOLDER_FILENAME)
-      const file = await fh.getFile()
-      if (file.size > 0) return
-    } catch { /* файл не найден */ }
-    // Лечим пропавший файл — пишем напрямую, в обход дневного гейта.
-    await writeFolderFile(handle, database, await exportBackup(database))
-  } catch { /* silent */ }
+    await withExternalBackupLock(database, 'folder', async () => {
+      const entry = await database.settings.get(FOLDER_HANDLE_KEY)
+      if (!entry) return
+      const handle = entry.value as FileSystemDirectoryHandle
+      if (await queryDirectoryPermission(handle) !== 'granted') return
+      try {
+        const fh = await handle.getFileHandle(FOLDER_FILENAME)
+        if ((await fh.getFile()).size > 0) return
+      } catch (error) {
+        if (!(error instanceof DOMException && error.name === 'NotFoundError')) throw error
+      }
+      const snapshot = await getExternalBackupSnapshot(database)
+      if (snapshot) await writeFolderFile(handle, database, snapshot)
+    })
+  } catch { /* Хранилище недоступно, повторим при следующей проверке. */ }
 }
 
 // ─── Periodic Background Sync ─────────────────────────────────────────────────
@@ -520,110 +637,85 @@ function errDetail(e: unknown): string {
   return String(err?.message ?? e ?? 'unknown').slice(0, 200)
 }
 
-// OPFS (Origin Private File System) — фича самого WebView, а не наша реализация.
-// В PWA (Chrome/десктоп) она давно и стабильно доступна, но в Android WebView
-// APK-сборки поддержка зависит от версии системного WebView на конкретном
-// устройстве — и мы никогда это не проверяли: сбой (в т.ч. сам метод
-// navigator.storage.getDirectory отсутствует) молча глотался в AutoBackupContext.
-// Телеметрия здесь — единственный способ узнать, реально ли этот уровень
-// защиты работает у APK-пользователей.
+// Доступность OPFS в APK зависит от WebView устройства. Контекст автобэкапа
+// продолжает работу с другими местами хранения даже при ошибке OPFS.
 export async function performOPFSBackup(database: AppTochiteDB): Promise<void> {
-  if (!navigator.storage?.getDirectory) {
-    track('opfs_unsupported').catch(() => {})
-    throw new Error('OPFS unsupported: navigator.storage.getDirectory is missing')
-  }
-
-  try {
-    const root = await navigator.storage.getDirectory()
-
-    await rotateDailyIfNeeded(root, database)
-
-    const backup = await exportBackup(database)
-
-    if (!isValidBackup(backup) || backup.data.clients.length === 0) {
-      // Пустая база (например, новый пользователь до первой заточки) — не сбой
-      // OPFS, поэтому не шлём как ошибку.
-      throw new Error('OPFS backup aborted: DB appears empty')
-    }
-
-    // В отличие от папки/облака, раньше здесь не было проверки на изменения —
-    // JSON.stringify + запись файла гонялись на каждом debounce-окне (~2 мин)
-    // даже когда данные не менялись. При большой базе (много фото) это заметно
-    // грузило главный поток без всякой пользы. LAST_AUTO_DATE_KEY и lastBackupAt
-    // всё равно обновляются ниже безусловно — rotateDailyIfNeeded зависит от даты
-    // «последнего прогона», а не от факта записи файла.
-    const signature = dataSignature(backup.data)
-    const sigEntry = await database.settings.get(OPFS_LAST_SIG_KEY)
-    let existingFileIsValid = false
-    if (signature === sigEntry?.value) {
-      const [sizeEntry, modifiedEntry] = await Promise.all([
-        database.settings.get(OPFS_LAST_SIZE_KEY),
-        database.settings.get(OPFS_LAST_MODIFIED_KEY),
-      ])
-      const expectedSize = sizeEntry?.value
-      const expectedModified = modifiedEntry?.value
-
-      if (typeof expectedSize === 'number' && typeof expectedModified === 'number') {
-        const stamp = await getAutoBackupFileStamp(root)
-        existingFileIsValid =
-          stamp?.size === expectedSize && stamp.lastModified === expectedModified
-      } else {
-        // Однократная совместимость с бэкапами, созданными до сохранения stamp.
-        // После чтения stamp запоминается, чтобы следующие проверки не разбирали
-        // весь JSON (включая фотографии) на каждом запуске авто-бэкапа.
-        const existingBackup = await readOPFSBackup()
-        if (existingBackup) {
-          try {
-            existingFileIsValid = dataSignature(existingBackup.data) === signature
-          } catch {
-            // Повреждённая внутренняя структура не должна блокировать пересоздание.
-          }
-        }
-        if (existingFileIsValid) {
-          const stamp = await getAutoBackupFileStamp(root)
-          if (stamp) {
-            await database.settings.bulkPut([
-              { key: OPFS_LAST_SIZE_KEY, value: stamp.size },
-              { key: OPFS_LAST_MODIFIED_KEY, value: stamp.lastModified },
-            ])
-          } else {
-            existingFileIsValid = false
-          }
-        }
+  await withOPFSBackupLock(async () => {
+    try {
+      if (!navigator.storage?.getDirectory) {
+        track('opfs_unsupported').catch(() => {})
+        throw new Error('OPFS unsupported: navigator.storage.getDirectory is missing')
       }
-    }
-
-    // Сохранённая сигнатура в IndexedDB не доказывает, что файл OPFS всё ещё
-    // существует и содержит этот бэкап: файл мог быть удалён или повреждён.
-    if (!existingFileIsValid) {
-      const json = JSON.stringify(backup)
-      const fileHandle = await root.getFileHandle(OPFS_FILENAME, { create: true })
-      const writable = await fileHandle.createWritable()
-      await writable.write(json)
-      await writable.close()
-
-      const stamp = await verifyAutoBackup(root, json)
-      if (!stamp) {
-        try { await root.removeEntry(OPFS_FILENAME) } catch { /* ignore */ }
-        throw new Error('OPFS backup integrity check failed')
+      const root = await navigator.storage.getDirectory()
+      const autoDirectory = await getOPFSBackupDirectory(root, Boolean(getSharpeningPhotoTable(database)))
+      try {
+        if (await rotateDailyIfNeeded(root, database, autoDirectory)) {
+          await database.settings.delete(OPFS_DAILY_ERROR_KEY).catch(() => {})
+        }
+      } catch (error) {
+        await recordOPFSBackupError(database, OPFS_DAILY_ERROR_KEY, error)
       }
 
-      await database.settings.bulkPut([
-        { key: OPFS_LAST_SIG_KEY, value: signature },
-        { key: OPFS_LAST_SIZE_KEY, value: stamp.size },
-        { key: OPFS_LAST_MODIFIED_KEY, value: stamp.lastModified },
-      ])
+      await saveCurrentOPFSBackup(database, autoDirectory)
+      await database.settings.delete(OPFS_CURRENT_ERROR_KEY).catch(() => {})
+    } catch (error) {
+      if (!(error instanceof Error) || !error.message.includes('DB appears empty')) {
+        await recordOPFSBackupError(database, OPFS_CURRENT_ERROR_KEY, error)
+      }
+      throw error
     }
+  })
+}
 
-    await database.settings.put({ key: LAST_AUTO_DATE_KEY, value: ymd(new Date()) })
-    await updateLastBackupAt(database)
-    writeSentinel(database).catch(() => {})
-  } catch (e) {
-    if (!(e instanceof Error) || !e.message.includes('DB appears empty')) {
-      track('opfs_backup_error', { detail: errDetail(e) }).catch(() => {})
-    }
-    throw e
+async function recordOPFSBackupError(database: AppTochiteDB, key: string, error: unknown) {
+  const detail = errDetail(error)
+  const value = error instanceof DOMException ? `${error.name}: ${detail}` : detail
+  track('opfs_backup_error', { detail, operation: key === OPFS_DAILY_ERROR_KEY ? 'daily' : 'current' }).catch(() => {})
+  await database.settings.put({ key, value }).catch(() => {})
+}
+
+export async function getOPFSBackupErrors(database: AppTochiteDB) {
+  const [daily, current] = await database.settings.bulkGet([OPFS_DAILY_ERROR_KEY, OPFS_CURRENT_ERROR_KEY])
+  return {
+    daily: typeof daily?.value === 'string' ? daily.value : null,
+    current: typeof current?.value === 'string' ? current.value : null,
   }
+}
+
+async function saveCurrentOPFSBackup(database: AppTochiteDB, autoDirectory: FileSystemDirectoryHandle): Promise<void> {
+  const sigEntry = await database.settings.get(OPFS_LAST_SIG_KEY)
+  const signature = typeof sigEntry?.value === 'string' && sigEntry.value.startsWith('content-v1:')
+    ? (await scanAutoBackup(database, false))?.signature ?? null
+    : null
+  let existingFileIsValid = false
+  if (signature !== null && signature === sigEntry?.value) {
+    const [sizeEntry, modifiedEntry] = await Promise.all([
+      database.settings.get(OPFS_LAST_SIZE_KEY),
+      database.settings.get(OPFS_LAST_MODIFIED_KEY),
+    ])
+    const stamp = await getAutoBackupFileStamp(autoDirectory)
+    existingFileIsValid = stamp !== null &&
+      stamp.size === sizeEntry?.value && stamp.lastModified === modifiedEntry?.value
+  }
+
+  // Сохранённая сигнатура в IndexedDB не доказывает, что файл OPFS всё ещё
+  // существует и содержит этот бэкап: файл мог быть удалён или повреждён.
+  if (!existingFileIsValid) {
+    const snapshot = await scanAutoBackup(database, true)
+    if (!snapshot?.file) throw new Error('OPFS backup aborted: DB appears empty')
+    const stamp = await commitOPFSBackup(autoDirectory, snapshot.file)
+    const savedAt = new Date(stamp.lastModified)
+
+    await database.settings.bulkPut([
+      { key: OPFS_LAST_SIG_KEY, value: snapshot.signature },
+      { key: OPFS_LAST_SIZE_KEY, value: stamp.size },
+      { key: OPFS_LAST_MODIFIED_KEY, value: stamp.lastModified },
+      { key: LAST_AUTO_DATE_KEY, value: ymd(savedAt) },
+      { key: 'lastBackupAt', value: savedAt.toISOString() },
+    ])
+  }
+
+  writeSentinel(database).catch(() => {})
 }
 
 export interface OPFSBackupMeta {
@@ -631,29 +723,37 @@ export interface OPFSBackupMeta {
   size: number
 }
 
-export async function getOPFSBackupMeta(): Promise<OPFSBackupMeta | null> {
+export async function getOPFSBackupMeta(schemaVersion = CURRENT_SCHEMA_VERSION): Promise<OPFSBackupMeta | null> {
   try {
-    const root = await navigator.storage.getDirectory()
-    const fileHandle = await root.getFileHandle(OPFS_FILENAME)
-    const file = await fileHandle.getFile()
-    if (file.size === 0) return null
+    const root = await openOPFSBackupDirectory(await navigator.storage.getDirectory(), schemaVersion >= SHARPENING_PHOTOS_SCHEMA_VERSION)
+    const file = await getCommittedOPFSFile(root)
+    if (!file) return null
     return { date: new Date(file.lastModified), size: file.size }
   } catch {
     return null
   }
 }
 
-export async function readOPFSBackup(): Promise<BackupFile | null> {
+export async function readOPFSBackup(schemaVersion = CURRENT_SCHEMA_VERSION, reportInvalid = false): Promise<BackupFile | null> {
+  let invalid: BackupValidationError | undefined
   try {
-    const root = await navigator.storage.getDirectory()
-    const fileHandle = await root.getFileHandle(OPFS_FILENAME)
-    const file = await fileHandle.getFile()
-    if (file.size === 0) return null
-    const parsed = JSON.parse(await file.text(), reviveDates)
-    return isValidBackup(parsed) ? parsed : null
-  } catch {
+    const root = await openOPFSBackupDirectory(await navigator.storage.getDirectory(), schemaVersion >= SHARPENING_PHOTOS_SCHEMA_VERSION)
+    for await (const file of readCommittedOPFSFiles(root)) {
+      try {
+        return parseBackup(await file.text(), true)
+      } catch (error) {
+        if (error instanceof BackupValidationError) {
+          if (reportInvalid && error.ambiguous) throw error
+          invalid ??= error
+        }
+      }
+    }
+  } catch (error) {
+    if (reportInvalid && error instanceof BackupValidationError) throw error
     return null
   }
+  if (reportInvalid && invalid) throw invalid
+  return null
 }
 
 export interface DailyBackupMeta {
@@ -678,7 +778,7 @@ export async function getDailyBackupMeta(database: AppTochiteDB): Promise<DailyB
   }
 }
 
-export async function readDailyBackup(database: AppTochiteDB): Promise<BackupFile | null> {
+export async function readDailyBackup(database: AppTochiteDB, reportInvalid = false): Promise<BackupFile | null> {
   const name = await getDailyFilename(database)
   if (!name) return null
   try {
@@ -686,9 +786,9 @@ export async function readDailyBackup(database: AppTochiteDB): Promise<BackupFil
     const fileHandle = await root.getFileHandle(name)
     const file = await fileHandle.getFile()
     if (file.size === 0) return null
-    const parsed = JSON.parse(await file.text(), reviveDates)
-    return isValidBackup(parsed) ? parsed : null
-  } catch {
+    return parseBackup(await file.text(), true)
+  } catch (error) {
+    if (reportInvalid && error instanceof BackupValidationError) throw error
     return null
   }
 }
@@ -707,13 +807,6 @@ export interface BackupFile {
   }
 }
 
-const ISO_DATE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/
-
-export function reviveDates(_key: string, value: unknown): unknown {
-  if (typeof value === 'string' && ISO_DATE.test(value)) return new Date(value)
-  return value
-}
-
 export function isValidBackup(obj: unknown): obj is BackupFile {
   if (!obj || typeof obj !== 'object') return false
   const b = obj as Record<string, unknown>
@@ -724,19 +817,8 @@ export function isValidBackup(obj: unknown): obj is BackupFile {
   )
 }
 
-export function getUnlinkedSharpenings(backup: BackupFile): Sharpening[] | null {
-  const clientIds = new Set(backup.data.clients.map(client => client?.id))
-  const unlinked: Sharpening[] = []
-  for (const sharpening of backup.data.sharpenings) {
-    if (!sharpening || !Number.isSafeInteger(sharpening.clientId)) return null
-    // A purged client can leave a deleted sharpening from a different trash batch.
-    if (!sharpening.deletedAt && !clientIds.has(sharpening.clientId)) unlinked.push(sharpening)
-  }
-  return unlinked
-}
-
 export function hasValidBackupClientLinks(backup: BackupFile): boolean {
-  return getUnlinkedSharpenings(backup)?.length === 0
+  return getUnlinkedSharpenings(backup).length === 0
 }
 
 export function buildCSV(rows: (string | number | null | undefined)[][]): string {
@@ -745,36 +827,44 @@ export function buildCSV(rows: (string | number | null | undefined)[][]): string
   return '﻿' + rows.map(r => r.map(escape).join(';')).join('\r\n')
 }
 
-// exportBackup читает sharpenings целиком, включая все фото «до/после» в base64 —
-// дорогая операция при большой базе. AutoBackupContext (OPFS/папка/облако) и экран
-// бэкапа (shareFile, CSV, кнопка «Сохранить») могут запросить её почти одновременно
-// (например, при возврате приложения в фокус) — без дедупликации это N параллельных
-// полных чтений одних и тех же таблиц, которые забивают главный поток и «подвешивают» UI.
-// Конкурентные вызовы для одной и той же БД переиспользуют один и тот же промис.
+// Ручной экспорт собирает объект со всеми фотографиями в памяти.
+// Параллельные вызовы для одной БД переиспользуют один промис.
 let inFlightExport: { db: AppTochiteDB; promise: Promise<BackupFile> } | null = null
 
 export function exportBackup(database: AppTochiteDB): Promise<BackupFile> {
   if (inFlightExport && inFlightExport.db === database) return inFlightExport.promise
-  const tables = [database.clients, database.sharpenings, database.stones, database.steels, database.knives, database.meta]
-  const promise = database.transaction('r', tables, async (): Promise<BackupFile> => {
-    const [clients, sharpenings, stones, steels, knives, meta] = await Promise.all([
-      database.clients.toArray(),
-      database.sharpenings.toArray(),
-      database.stones.toArray(),
-      database.steels.toArray(),
-      database.knives.toArray(),
-      database.meta.toArray(),
-    ])
-    return {
-      version: 2,
-      exportedAt: new Date().toISOString(),
-      data: { clients, sharpenings, stones, steels, knives, meta },
-    }
-  }).finally(() => {
+  const photoTable = getSharpeningPhotoTable(database)
+  const promise = database.transaction('r', backupTables(database, photoTable), () =>
+    readBackupData(database, photoTable)).finally(() => {
     if (inFlightExport?.promise === promise) inFlightExport = null
   })
   inFlightExport = { db: database, promise }
   return promise
+}
+
+async function readBackupData(
+  database: AppTochiteDB, photoTable: Table<SharpeningPhoto> | undefined, verifyPhotos = false,
+): Promise<BackupFile> {
+  const collectSharpenings = async () => {
+    if (!photoTable) return database.sharpenings.toArray()
+    const result: Sharpening[] = []
+    let photoCount = 0
+    await forEachBackupSharpening(database, photoTable, (row, count) => {
+      result.push(row)
+      photoCount += count
+    })
+    if (verifyPhotos && await photoTable.count() !== photoCount) throw new Error('Unlinked sharpening photos')
+    return result
+  }
+  const [clients, sharpenings, stones, steels, knives, meta] = await Promise.all([
+    database.clients.toArray(),
+    collectSharpenings(),
+    database.stones.toArray(),
+    database.steels.toArray(),
+    database.knives.toArray(),
+    database.meta.toArray(),
+  ])
+  return { version: 2, exportedAt: new Date().toISOString(), data: { clients, sharpenings, stones, steels, knives, meta } }
 }
 
 export interface MergeStats {
@@ -865,38 +955,71 @@ async function mergeRefTable<T extends { id?: number; updatedAt?: Date }>(
   }
 }
 
-// Merge бэкапа в живую базу. Идентичность записей:
-//  - clients/sharpenings — по guid (схема v9); «Я» всегда мапится на локального
-//    isSelf-клиента. Файлы без guid (старые экспорты) сопоставляются по id —
-//    прежнее поведение для restore на том же устройстве.
-//  - справочники — по natural key (см. выше).
-// Коллизия id (запись другого устройства с занятым id) разрешается вставкой под
-// новым автоинкрементным id; clientId заточек ремапится через clientIdMap.
-export async function mergeBackup(database: AppTochiteDB, backup: BackupFile): Promise<MergeStats> {
-  if (!hasValidBackupClientLinks(backup)) throw new Error('Invalid backup client links')
+export class BackupMergeConflict extends Error {
+  readonly reason: 'legacyIdCollision' | 'ambiguousSelf' | 'clientDeletionConflict'
+
+  constructor(reason: BackupMergeConflict['reason']) {
+    super(reason)
+    this.reason = reason
+  }
+}
+
+async function hasLegacyIdCollision<T extends { id?: number; guid?: string }>(table: Table<T>, rows: T[]) {
+  const ids = rows.flatMap(row => row.id !== undefined && !row.guid ? [row.id] : [])
+  if (!ids.length) return false
+  const [occupied] = await table.where(':id').anyOf(ids).limit(1).primaryKeys()
+  return occupied !== undefined
+}
+
+async function checkMergeIdentity(database: AppTochiteDB, backup: BackupFile) {
+  const localSelfs = await database.clients.filter(client => client.isSelf).limit(2).toArray()
+  const fileSelfs = backup.data.clients.filter(client => client.isSelf)
+  if (localSelfs.length > 1 || fileSelfs.length > 1) throw new BackupMergeConflict('ambiguousSelf')
+
+  const [localSelf] = localSelfs
+  const clients = localSelf ? backup.data.clients.filter(client => !client.isSelf) : backup.data.clients
+  if (await hasLegacyIdCollision(database.clients, clients) ||
+      await hasLegacyIdCollision(database.sharpenings, backup.data.sharpenings)) {
+    throw new BackupMergeConflict('legacyIdCollision')
+  }
+  return localSelf
+}
+
+// Предпросмотр получает уже проверенный файл, включая возможные несвязанные строки.
+export async function checkBackupMerge(database: AppTochiteDB, backup: BackupFile): Promise<void> {
+  await database.transaction('r', database.clients, database.sharpenings, async () => {
+    await checkMergeIdentity(database, backup)
+  })
+}
+
+export async function mergeBackup(
+  database: AppTochiteDB, input: BackupFile, checkCurrent?: () => Promise<void>,
+): Promise<MergeStats> {
+  const backup = validateBackup(input)
   const stats: MergeStats = { added: 0, updated: 0, skipped: 0 }
+  const photoTable = getSharpeningPhotoTable(database)
 
   await database.transaction(
     'rw',
-    [database.clients, database.sharpenings, database.stones, database.steels, database.knives, database.meta],
+    backupTables(database, photoTable),
     async () => {
+      const localSelf = await checkMergeIdentity(database, backup)
+      if (checkCurrent) await checkCurrent()
       // ── Клиенты ────────────────────────────────────────────────────────────
       // fileId → deviceId для всех клиентов из файла (нужно заточкам ниже).
       const clientIdMap = new Map<number, number>()
-      const localSelf = await database.clients.filter(c => c.isSelf).first()
+      const deletedClientIds = new Set<number>()
+      // Занимаем свободные входные ID до выдачи автоинкрементных ключей.
+      const remappedClients: (Client & { id: number })[] = []
 
       for (const fileClient of backup.data.clients) {
         if (fileClient.id == null) continue
 
         let device: Client | undefined
-        if (fileClient.isSelf) {
+        if (fileClient.isSelf && localSelf) {
           device = localSelf
         } else if (fileClient.guid) {
           device = await database.clients.where('guid').equals(fileClient.guid).first()
-        } else {
-          // Легаси-файл без guid: по id, но локального «Я» не-self записью не трогаем.
-          const byId = await database.clients.get(fileClient.id)
-          device = byId && !byId.isSelf ? byId : undefined
         }
 
         if (device?.id != null) {
@@ -907,33 +1030,37 @@ export async function mergeBackup(database: AppTochiteDB, backup: BackupFile): P
               id: device.id,
               guid: device.guid ?? fileClient.guid ?? uuid(),
             })
+            if (fileClient.deletedAt) deletedClientIds.add(device.id)
             stats.updated++
           } else {
             stats.skipped++
           }
         } else {
-          const record: Client = { ...fileClient, guid: fileClient.guid ?? uuid() }
-          const occupant = await database.clients.get(fileClient.id)
-          if (occupant) {
-            const newId = Number(await database.clients.add({ ...record, id: undefined }))
-            clientIdMap.set(fileClient.id, newId)
+          const record = { ...fileClient, id: fileClient.id, guid: fileClient.guid ?? uuid() }
+          if (await database.clients.where(':id').equals(fileClient.id).count()) {
+            remappedClients.push(record)
           } else {
-            await database.clients.put(record)
+            await database.clients.add(record)
             clientIdMap.set(fileClient.id, fileClient.id)
+            if (record.deletedAt) deletedClientIds.add(fileClient.id)
           }
           stats.added++
         }
       }
+      for (const record of remappedClients) {
+        const newId = Number(await database.clients.add({ ...record, id: undefined }))
+        clientIdMap.set(record.id, newId)
+        if (record.deletedAt) deletedClientIds.add(newId)
+      }
 
       // ── Заточки ────────────────────────────────────────────────────────────
+      const remappedSharpenings: Sharpening[] = []
       for (const fileSh of backup.data.sharpenings) {
-        if (!fileSh.id) continue
+        if (fileSh.id == null) continue
         const mappedClientId = clientIdMap.get(fileSh.clientId)
         let device: Sharpening | undefined
         if (fileSh.guid) {
           device = await database.sharpenings.where('guid').equals(fileSh.guid).first()
-        } else if (mappedClientId != null) {
-          device = await database.sharpenings.get(fileSh.id)
         }
 
         // Unlinked tombstones can update a known sharpening by GUID only.
@@ -946,25 +1073,27 @@ export async function mergeBackup(database: AppTochiteDB, backup: BackupFile): P
 
         if (device?.id != null) {
           if (shouldTakeFileSoftDeletable(device, candidate)) {
-            await database.sharpenings.put({
+            await writeSharpening(database.sharpenings, photoTable, {
               ...candidate,
               id: device.id,
               guid: device.guid ?? candidate.guid ?? uuid(),
-            })
+            }, 'put')
             stats.updated++
           } else {
             stats.skipped++
           }
         } else {
           const record: Sharpening = { ...candidate, guid: candidate.guid ?? uuid() }
-          const occupant = await database.sharpenings.get(fileSh.id)
-          if (occupant) {
-            await database.sharpenings.add({ ...record, id: undefined })
+          if (await database.sharpenings.where(':id').equals(fileSh.id).count()) {
+            remappedSharpenings.push(record)
           } else {
-            await database.sharpenings.put(record)
+            await writeSharpening(database.sharpenings, photoTable, record, 'add')
           }
           stats.added++
         }
+      }
+      for (const record of remappedSharpenings) {
+        await writeSharpening(database.sharpenings, photoTable, { ...record, id: undefined }, 'add')
       }
 
       // ── Справочники ────────────────────────────────────────────────────────
@@ -978,23 +1107,43 @@ export async function mergeBackup(database: AppTochiteDB, backup: BackupFile): P
           if (!existing) await database.meta.put(entry)
         }
       }
+
+      // Check the final local links after GUID remapping and last-write-wins.
+      for (const id of deletedClientIds) {
+        const client = await database.clients.get(id)
+        if (!client?.deletedAt) continue
+        const active = await database.sharpenings.where('clientId').equals(id).and(row => !row.deletedAt).first()
+        if (active) {
+          throw new BackupMergeConflict('clientDeletionConflict')
+        }
+      }
     }
   )
 
   return stats
 }
 
+function explicitIdsFirst<T extends { id?: number }>(rows: T[]): T[] {
+  // An auto-generated key must not collide with an explicit key later in the file.
+  if (rows.every(row => row.id !== undefined)) return rows
+  return [...rows.filter(row => row.id !== undefined), ...rows.filter(row => row.id === undefined)]
+}
+
 export async function restoreBackup(
-  database: AppTochiteDB, backup: BackupFile, onWritten?: (count: number) => void,
+  database: AppTochiteDB, input: BackupFile, onWritten?: (count: number) => void,
+  { checkCurrent, recoveryPoint = false }: { checkCurrent?: () => Promise<void>; recoveryPoint?: boolean } = {},
 ): Promise<void> {
-  if (!hasValidBackupClientLinks(backup)) throw new Error('Invalid backup client links')
+  const backup = validateBackup(input)
+  const photoTable = getSharpeningPhotoTable(database)
   await database.transaction(
     'rw',
-    [database.clients, database.sharpenings, database.stones, database.steels, database.knives, database.meta],
+    backupTables(database, photoTable),
     async () => {
+      if (checkCurrent) await checkCurrent()
       // meta трогаем только если в файле он есть. Иначе старый бэкап без meta
       // сбросит seedVersion → seed зальётся заново поверх восстановленных справочников.
-      const hasMeta = Array.isArray(backup.data.meta) && backup.data.meta.length > 0
+      const meta = backup.data.meta
+      const hasMeta = meta !== undefined && (recoveryPoint || meta.length > 0)
       const clearTasks = [
         database.clients.clear(),
         database.sharpenings.clear(),
@@ -1003,26 +1152,32 @@ export async function restoreBackup(
         database.knives.clear(),
       ]
       if (hasMeta) clearTasks.push(database.meta.clear())
+      if (photoTable) clearTasks.push(photoTable.clear())
       await Promise.all(clearTasks)
       // Записям из старых бэкапов (до v9) присваиваем guid прямо при восстановлении:
       // после restore в базе не должно быть записей без кросс-устройственной идентичности.
       const withGuid = <T extends { guid?: string }>(arr: T[]): T[] =>
-        arr.map(r => (r.guid ? r : { ...r, guid: uuid() }))
+        recoveryPoint ? arr : arr.map(r => (r.guid ? r : { ...r, guid: uuid() }))
+      const stones = explicitIdsFirst(backup.data.stones)
       const putTasks = [
-        database.clients.bulkPut(withGuid(backup.data.clients)),
-        database.stones.bulkPut(backup.data.stones.map(normalizeStoneFromBackup)),
-        database.steels.bulkPut(backup.data.steels),
-        database.knives.bulkPut(backup.data.knives),
+        database.clients.bulkPut(withGuid(explicitIdsFirst(backup.data.clients))),
+        database.stones.bulkPut(recoveryPoint ? stones : stones.map(normalizeStoneFromBackup)),
+        database.steels.bulkPut(explicitIdsFirst(backup.data.steels)),
+        database.knives.bulkPut(explicitIdsFirst(backup.data.knives)),
       ]
-      if (hasMeta) putTasks.push(database.meta.bulkPut(backup.data.meta!))
+      if (hasMeta) putTasks.push(database.meta.bulkPut(meta))
       await Promise.all(putTasks)
 
       // Ограничиваем число одновременных запросов с фото. Все порции остаются в одной транзакции.
-      const rows = backup.data.sharpenings
+      const rows = explicitIdsFirst(backup.data.sharpenings)
       const batchSize = 16
       for (let offset = 0; offset < rows.length; offset += batchSize) {
-        const batch = rows.slice(offset, offset + batchSize)
-        await database.sharpenings.bulkPut(withGuid(batch))
+        const batch = withGuid(rows.slice(offset, offset + batchSize))
+        if (photoTable) {
+          for (const row of batch) await writeSharpening(database.sharpenings, photoTable, row, 'put')
+        } else {
+          await database.sharpenings.bulkPut(batch)
+        }
         onWritten?.(offset + batch.length)
       }
     }

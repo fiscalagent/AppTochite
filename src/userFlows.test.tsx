@@ -6,15 +6,25 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ToastProvider } from './components/Toast/ToastContext'
 import BottomNav from './components/BottomNav/BottomNav'
 import { db } from './db/instance'
-import { LocaleProvider } from './i18n'
+import { getSharpeningWithPhotos } from './db/sharpeningPhotos'
+import * as backup from './utils/backup'
+import { createPreRestoreSnapshot, exportBackup, restoreBackup } from './utils/backup'
+import * as safFolder from './plugins/safFolder'
+import { parseBackup } from './utils/backupImport'
+import { fmtDateTimeLong, LocaleProvider } from './i18n'
 import { ru } from './i18n/dict/ru'
 import BackupScreen from './screens/Backup/BackupScreen'
+import ReferenceScreen from './screens/Reference/ReferenceScreen'
+import { Recovery } from './screens/Recovery/entry'
+import duplicateClientBackup from './test-fixtures/backup-duplicate-client.json'
+import { mockOPFS } from './test-fixtures/mockOPFS'
 import ClientCard from './screens/Clients/ClientCard'
 import ClientForm from './screens/Clients/ClientForm'
 import ClientList from './screens/Clients/ClientList'
 import HistoryFeed from './screens/History/HistoryFeed'
 import SharpeningDetail from './screens/Sharpening/SharpeningDetail'
 import SharpeningForm from './screens/Sharpening/SharpeningForm'
+import TrashScreen from './screens/Trash/TrashScreen'
 
 vi.mock('./db/instance', async () => {
   const schema = await import('./db/db')
@@ -40,6 +50,7 @@ afterEach(async () => {
   host.remove()
   await db.delete()
   vi.restoreAllMocks()
+  vi.unstubAllEnvs()
   vi.unstubAllGlobals()
 })
 
@@ -53,6 +64,8 @@ async function renderAt(path: string) {
     { path: '/sharpenings/:id', element: <SharpeningDetail /> },
     { path: '/history', element: <HistoryFeed /> },
     { path: '/backup', element: <BackupScreen /> },
+    { path: '/reference/:tab', element: <ReferenceScreen /> },
+    { path: '/trash', element: <TrashScreen /> },
   ] }], { initialEntries: [path] })
   await act(async () => root.render(<LocaleProvider><ToastProvider><RouterProvider router={router} /></ToastProvider></LocaleProvider>))
   return router
@@ -83,6 +96,69 @@ async function type(input: HTMLInputElement, value: string) {
   })
 }
 
+describe('stone catalog CSV export', () => {
+  it.each(['capacitor', 'production'])('exports the full loaded catalog in %s mode', async mode => {
+    vi.stubEnv('MODE', mode)
+    const save = vi.spyOn(safFolder, 'saveStonesCsv').mockResolvedValue(true)
+    const download = vi.spyOn(backup, 'downloadBlob').mockImplementation(() => {})
+    const stones = [
+      { brand: 'Камень; №1', isCustom: true },
+      { brand: 'Naniwa', isCustom: false },
+    ]
+    let finishLoading!: (rows: typeof stones) => void
+    const loading = new Promise<typeof stones>(resolve => { finishLoading = resolve })
+    vi.spyOn(db.stones, 'toArray').mockReturnValue(loading as ReturnType<typeof db.stones.toArray>)
+
+    await renderAt('/reference/stones')
+    const exportButton = button(ru.reference.exportCsv)
+    expect(exportButton.disabled).toBe(true)
+    finishLoading(stones)
+    await waitFor(() => expect(exportButton.disabled).toBe(false))
+    await type(host.querySelector('input:not([type=file])')!, 'Naniwa')
+    expect(host.textContent).not.toContain('Камень; №1')
+    await click(exportButton)
+
+    let content: string
+    if (mode === 'capacitor') {
+      expect(save).toHaveBeenCalledTimes(1)
+      expect(download).not.toHaveBeenCalled()
+      expect(document.body.textContent).toContain(ru.reference.stonesExportSaved)
+      content = save.mock.calls[0][0]
+    } else {
+      expect(download).toHaveBeenCalledExactlyOnceWith(expect.any(Blob), 'stones.csv')
+      expect(save).not.toHaveBeenCalled()
+      const [blob] = download.mock.calls[0]
+      expect(blob.type).toBe('text/csv;charset=utf-8')
+      content = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader()
+        reader.onload = () => resolve(String(reader.result))
+        reader.onerror = () => reject(reader.error)
+        reader.readAsText(blob)
+      })
+    }
+    expect(content).toContain('"Название";"мкм";"FEPA";"JIS";"ГОСТ";"тип";"СОЖ"')
+    expect(content).toContain('"Камень; №1"')
+    expect(content).toContain('"Naniwa"')
+  })
+
+  it.each([
+    { scenario: 'cancelled', errorShown: false },
+    { scenario: 'write failed', errorShown: true },
+  ])('handles Android export when $scenario', async ({ errorShown }) => {
+    vi.stubEnv('MODE', 'capacitor')
+    const save = vi.spyOn(safFolder, 'saveStonesCsv')
+    if (errorShown) save.mockRejectedValue(new Error('No space left'))
+    else save.mockResolvedValue(false)
+    await renderAt('/reference/stones')
+    const exportButton = button(ru.reference.exportCsv)
+    await waitFor(() => expect(exportButton.disabled).toBe(false))
+    await click(exportButton)
+    expect(exportButton.disabled).toBe(false)
+    expect(document.body.textContent?.includes(ru.reference.stonesExportError)).toBe(errorShown)
+    expect(document.body.textContent).not.toContain(ru.reference.stonesExportSaved)
+  })
+})
+
 async function importText(text: string, size?: number) {
   const input = host.querySelector<HTMLInputElement>('input[type=file]')!
   const file = new File([text], 'backup.json', { type: 'application/json' })
@@ -90,6 +166,7 @@ async function importText(text: string, size?: number) {
   Object.defineProperty(file, 'text', { value: async () => text })
   Object.defineProperty(input, 'files', { configurable: true, value: [file] })
   await act(async () => input.dispatchEvent(new Event('change', { bubbles: true })))
+  await waitFor(() => expect(host.textContent).not.toContain(ru.backup.reading))
 }
 
 function replaceDialog(): Element {
@@ -110,7 +187,218 @@ const legacyBackup = {
   },
 }
 
+describe.each(['regular', 'recovery'] as const)('%s JSON import', screen => {
+  async function renderImportScreen() {
+    if (screen === 'regular') await renderAt('/backup')
+    else await act(async () => root.render(<Recovery interrupted={false} onNormal={() => {}} />))
+  }
+
+  it.each([
+    ['client ID', duplicateClientBackup, ru.backup.validation.duplicateId(ru.backup.validation.tables.clients)],
+    ['sharpening ID', { ...legacyBackup, data: { ...legacyBackup.data, sharpenings: [
+      legacyBackup.data.sharpenings[0], { ...legacyBackup.data.sharpenings[0], deletedAt: date },
+    ] } }, ru.backup.validation.duplicateId(ru.backup.validation.tables.sharpenings)],
+    ['client GUID', { ...legacyBackup, data: { ...legacyBackup.data, clients: [
+      { ...legacyBackup.data.clients[0], guid: 'same' },
+      { ...legacyBackup.data.clients[0], id: 43, guid: 'same', deletedAt: date },
+    ] } }, ru.backup.validation.duplicateGuid(ru.backup.validation.tables.clients)],
+    ['sharpening GUID', { ...legacyBackup, data: { ...legacyBackup.data, sharpenings: [
+      { ...legacyBackup.data.sharpenings[0], guid: 'same' },
+      { ...legacyBackup.data.sharpenings[0], id: 18, guid: 'same', deletedAt: date },
+    ] } }, ru.backup.validation.duplicateGuid(ru.backup.validation.tables.sharpenings)],
+    ['meta key', { ...legacyBackup, data: { ...legacyBackup.data, meta: [
+      { key: 'seedVersion', value: 1 }, { key: 'seedVersion', value: 2 },
+    ] } }, ru.backup.validation.duplicateMeta],
+  ])('rejects duplicate %s before offering write actions', async (_label, invalid, reason) => {
+    const client = { id: 42, name: 'Original client', isSelf: false, createdAt: date }
+    const row = { id: 17, clientId: client.id, knifeBrand: 'Original knife', status: 'done', receivedAt: date }
+    await restoreBackup(db, parseBackup(JSON.stringify({ ...legacyBackup, data: {
+      ...legacyBackup.data, clients: [client], sharpenings: [
+        { ...row, photosBefore: ['data:image/jpeg;base64,AAAA', 'data:image/jpeg;base64,BBBB'] },
+        { ...row, id: 18, deletedAt: date, photosAfter: ['data:image/jpeg;base64,CCCC'] },
+      ], meta: [{ key: 'seedVersion', value: 17 }],
+    } })))
+    const before = (await exportBackup(db)).data
+    await renderImportScreen()
+    await importText(JSON.stringify(invalid))
+    expect(document.body.textContent).toContain(reason)
+    expect(document.body.textContent).toContain(ru.backup.validation.unchanged)
+    const writeLabels = [ru.backup.replaceAll, ru.backup.merge, ru.recovery.replace]
+    const buttons = [...host.querySelectorAll('button')].map(btn => btn.textContent)
+    for (const label of writeLabels) expect(buttons).not.toContain(label)
+    expect((await exportBackup(db)).data).toEqual(before)
+  })
+
+  it.each([1, 2])('restores JSON v%i with typed dates, original text and ordered photos', async version => {
+    const text = '2026-01-01T00:00:00Z'
+    const client = {
+      ...legacyBackup.data.clients[0], name: text,
+      ...(version === 2 ? { guid: 'client', updatedAt: date } : {}),
+    }
+    const row = {
+      ...legacyBackup.data.sharpenings[0], knifeBrand: text, comment: text, status: 'done', doneAt: date,
+      photosBefore: ['data:image/jpeg;base64,AAAA', 'data:image/jpeg;base64,BBBB'],
+      photosAfter: ['data:image/jpeg;base64,CCCC', 'data:image/jpeg;base64,DDDD'],
+      ...(version === 2 ? { guid: 'sharpening', deletedAt: date } : {}),
+    }
+    await renderImportScreen()
+    await importText(JSON.stringify({ ...legacyBackup, version, data: {
+      ...legacyBackup.data, clients: [client], sharpenings: [row],
+      stones: [{ brand: text, isCustom: true, updatedAt: date }, { id: 1, brand: 'Explicit ID', isCustom: true }],
+      ...(version === 2 ? { meta: [{ key: 'seedVersion', value: 17 }] } : {}),
+    } }))
+    if (screen === 'regular') {
+      await click(button(ru.backup.replaceAll))
+      await click(button(ru.backup.replaceAll, replaceDialog()))
+    } else {
+      await waitFor(() => expect(host.querySelector('input[type=checkbox]')).not.toBeNull())
+      await click(host.querySelector<HTMLInputElement>('input[type=checkbox]')!)
+      await click(button(ru.recovery.replace))
+      await waitFor(() => expect(host.textContent).toContain(ru.recovery.done))
+    }
+    const restoredDate = new Date(date)
+    await waitFor(() => expect(host.textContent).not.toContain(ru.backup.replaceAll))
+    const result = (await exportBackup(db)).data
+    expect(result.clients).toEqual([{ ...client, guid: client.guid ?? expect.any(String), createdAt: restoredDate,
+      ...(version === 2 ? { updatedAt: restoredDate } : {}) }])
+    expect(result.sharpenings).toEqual([{ ...row, guid: row.guid ?? expect.any(String), receivedAt: restoredDate,
+      doneAt: restoredDate, ...(version === 2 ? { deletedAt: restoredDate } : {}) }])
+    expect(result.stones).toEqual([
+      { id: 1, brand: 'Explicit ID', isCustom: true },
+      { id: 2, brand: text, isCustom: true, updatedAt: restoredDate },
+    ])
+    expect(result.meta).toEqual(version === 2 ? [{ key: 'seedVersion', value: 17 }] : [])
+  })
+})
+
+it('explains why manual purge kept a client in Trash', async () => {
+  await restoreBackup(db, parseBackup(JSON.stringify({ ...legacyBackup, data: {
+    ...legacyBackup.data,
+    clients: [{ ...legacyBackup.data.clients[0], deletedAt: date, deletedBatchId: 'client-batch' }],
+  } })))
+  const before = (await exportBackup(db)).data
+  await renderAt('/trash')
+  await waitFor(() => expect(host.textContent).toContain(ru.trash.purge))
+  await click(button(ru.trash.purge))
+  await click(button(ru.components.confirmDelete, document.body))
+  await waitFor(() => expect(document.body.textContent).toContain(ru.trash.purgeClientRetained))
+  expect((await exportBackup(db)).data).toEqual(before)
+  expect(host.textContent).toContain(ru.trash.purge)
+})
+
 describe('backup screen', () => {
+  beforeEach(() => {
+    mockOPFS()
+  })
+
+  it('previews the previous point after restart when the newest confirmed JSON is broken', async () => {
+    const storage = mockOPFS()
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-12-25T14:30:00Z'))
+    const row = legacyBackup.data.sharpenings[0]
+    await restoreBackup(db, parseBackup(JSON.stringify({ ...legacyBackup, data: {
+      ...legacyBackup.data,
+      sharpenings: [
+        { ...row, photosBefore: ['second', 'first'], photosAfter: ['fourth', 'third'] },
+        { ...row, id: 18, deletedAt: date },
+      ],
+      meta: [{ key: 'test', value: 'previous' }],
+    } })))
+    const expected = (await exportBackup(db)).data
+    const previous = await createPreRestoreSnapshot(db)
+    if (previous.status !== 'created') throw new Error(previous.status)
+    clock.mockReturnValue(Date.parse('2026-12-26T14:30:00Z'))
+    await db.clients.add({ name: 'Newer client', isSelf: false, createdAt: new Date(date) })
+    const fresh = await createPreRestoreSnapshot(db)
+    if (fresh.status !== 'created') throw new Error(fresh.status)
+    clock.mockRestore()
+    const before = (await exportBackup(db)).data
+    const router = await renderAt('/backup')
+    await waitFor(() => expect(host.textContent).toContain(ru.backup.copyBrowserPreRestore))
+    await click(button(ru.backup.copyRestoreBtn))
+    await waitFor(() => expect(host.textContent).toContain(ru.backup.recoveryPreviewFile(
+      fmtDateTimeLong('ru', fresh.meta.date), fresh.meta.size.toLocaleString('ru'),
+    )))
+    await click(button(ru.common.cancel))
+
+    const directory = [...storage.directories.values()][0]
+    const newest = directory.files.get('apptochite-auto.json')!
+    const damageClock = vi.spyOn(Date, 'now').mockReturnValue(fresh.meta.date.getTime())
+    const writer = await newest.createWritable()
+    await writer.write('!' + newest.lastContent.slice(1))
+    await writer.close()
+    damageClock.mockRestore()
+    const files = () => [...directory.files].map(([name, file]) => [name, file.lastContent, file.writables.length])
+    const committed = files()
+    db.close()
+    await db.open()
+
+    await waitFor(() => expect(host.textContent).toContain(ru.backup.copyBrowserPreRestore))
+    await click(button(ru.backup.copyRestoreBtn))
+    const previousDate = fmtDateTimeLong('ru', previous.meta.date)
+    await waitFor(() => expect(host.textContent).toContain(ru.backup.recoveryFallback.invalid(previousDate)))
+    expect(host.textContent).toContain(ru.backup.recoveryPreviewFile(previousDate, previous.meta.size.toLocaleString('ru')))
+    expect(host.textContent).toContain(`${ru.backup.rowClients}1`)
+    expect(host.textContent).toContain(`${ru.backup.rowSharpenings}2`)
+    expect((await exportBackup(db)).data).toEqual(before)
+    expect(files()).toEqual(committed)
+    await click(button(ru.backup.replaceAll))
+    expect((await exportBackup(db)).data).toEqual(before)
+    expect(files()).toEqual(committed)
+    await click(button(ru.backup.replaceAll, replaceDialog()))
+    await waitFor(() => expect(router.state.location.pathname).toBe('/'))
+    expect((await exportBackup(db)).data).toEqual(expected)
+  })
+
+  it.each(['invalid', 'storage'] as const)('reports %s and leaves the external file picker available', async reason => {
+    const storage = mockOPFS()
+    await db.meta.put({ key: 'test', value: true })
+    const point = await createPreRestoreSnapshot(db)
+    if (point.status !== 'created') throw new Error(point.status)
+    const slot = [...storage.directories.values()][0].files.get('apptochite-auto-alt.json')!
+    const file = await slot.getFile()
+    if (reason === 'storage') {
+      vi.spyOn(navigator.storage, 'getDirectory').mockRejectedValue(new DOMException('Denied', 'SecurityError'))
+    } else {
+      vi.spyOn(file, 'text').mockResolvedValue('{broken')
+      vi.spyOn(slot, 'getFile').mockResolvedValue(file)
+    }
+    const before = (await exportBackup(db)).data
+    await renderAt('/backup')
+    if (reason === 'invalid') {
+      await waitFor(() => expect(host.textContent).toContain(ru.backup.copyBrowserPreRestore))
+      await click(button(ru.backup.copyRestoreBtn))
+    }
+    await waitFor(() => expect(host.textContent).toContain(ru.backup.recoveryReadErrors[reason]))
+    expect(host.textContent).not.toContain(ru.backup.replaceAll)
+    expect(button(ru.backup.chooseFile).disabled).toBe(false)
+    expect((await exportBackup(db)).data).toEqual(before)
+    await importText(JSON.stringify(legacyBackup))
+    expect(button(ru.backup.replaceAll).disabled).toBe(false)
+  })
+
+  it.each(['replace', 'merge'] as const)('blocks %s when OPFS is unavailable and ignores repeated clicks during preparation', async mode => {
+    await db.meta.put({ key: 'test', value: true })
+    await renderAt('/backup')
+    await importText(JSON.stringify(legacyBackup))
+    let rejectDirectory!: (error: Error) => void
+    const getDirectory = vi.spyOn(navigator.storage, 'getDirectory').mockImplementationOnce(() =>
+      new Promise((_resolve, reject) => { rejectDirectory = reject }))
+    if (mode === 'replace') await click(button(ru.backup.replaceAll))
+    const apply = mode === 'replace' ? button(ru.backup.replaceAll, replaceDialog()) : button(ru.backup.merge)
+    await act(async () => { apply.click(); apply.click() })
+    await waitFor(() => expect(rejectDirectory).toBeTypeOf('function'))
+    expect(host.textContent).toContain(ru.backup.preparingRecoveryPoint)
+    expect(button(ru.backup.merge).disabled).toBe(true)
+    expect(button(ru.backup.replaceAll).disabled).toBe(true)
+    expect(getDirectory).toHaveBeenCalledTimes(1)
+    await act(async () => rejectDirectory(new DOMException('Denied', 'SecurityError')))
+    expect(host.textContent).toContain(ru.backup.recoveryPointErrors.unavailable)
+    expect(button(ru.backup.saveBackupJson).disabled).toBe(false)
+    expect(await db.clients.count()).toBe(0)
+    expect(await db.meta.get('test')).toEqual({ key: 'test', value: true })
+    expect(button(ru.backup.merge).disabled).toBe(false)
+  })
+
   it.each([199, 200, 201, 250, 500, 1024])('accepts a reported file size of %i MiB for preview', async size => {
     await renderAt('/backup')
     await importText(JSON.stringify(legacyBackup), size * 1024 ** 2)
@@ -122,7 +410,7 @@ describe('backup screen', () => {
     await db.clients.add({ name: 'Original', isSelf: false, createdAt: new Date() })
     await renderAt('/backup')
     await importText(JSON.stringify(legacyBackup))
-    vi.spyOn(db.sharpenings, 'bulkPut').mockRejectedValueOnce(new DOMException('Full', 'QuotaExceededError'))
+    vi.spyOn(db.sharpenings, 'put').mockRejectedValueOnce(new DOMException('Full', 'QuotaExceededError'))
     await click(button(ru.backup.replaceAll))
     await click(button(ru.backup.replaceAll, replaceDialog()))
     await waitFor(() => expect(document.body.textContent).toContain(ru.backup.noSpace))
@@ -146,21 +434,74 @@ describe('backup screen', () => {
     expect(await db.sharpenings.get(17)).toMatchObject({ clientId: 42, receivedAt: new Date(date) })
   })
 
+  it('merges a legacy backup with free IDs and blocks a second merge in its preview', async () => {
+    await renderAt('/backup')
+    await importText(JSON.stringify(legacyBackup))
+    await click(button(ru.backup.merge))
+    await waitFor(() => expect(host.textContent).toContain(ru.backup.mergeDone))
+    await click(button(ru.backup.close))
+    await importText(JSON.stringify(legacyBackup))
+    expect(button(ru.backup.merge).disabled).toBe(true)
+    expect(host.querySelector('[role=alert]')?.textContent).toBe(ru.backup.mergeBlocked.legacyIdCollision)
+    expect(button(ru.backup.replaceAll).disabled).toBe(false)
+    expect(await db.clients.count()).toBe(1)
+    expect(await db.clients.get(42)).toMatchObject({ guid: expect.any(String) })
+    expect(await db.sharpenings.toArray()).toMatchObject([{ id: 17, clientId: 42, guid: expect.any(String) }])
+    await click(button(ru.common.cancel))
+    expect(button(ru.backup.chooseFile).disabled).toBe(false)
+  })
+
+  it('shows a conflict when an ID becomes occupied after preview', async () => {
+    await renderAt('/backup')
+    await importText(JSON.stringify(legacyBackup))
+    expect(button(ru.backup.merge).disabled).toBe(false)
+    const intervening = { id: 42, name: 'Created after preview', isSelf: false, createdAt: new Date(date) }
+    await db.clients.add(intervening)
+    await click(button(ru.backup.merge))
+    await waitFor(() => expect(host.textContent).toContain(ru.backup.mergeBlocked.legacyIdCollision))
+    expect(button(ru.backup.merge).disabled).toBe(true)
+    expect(await db.clients.toArray()).toEqual([intervening])
+    expect(await db.sharpenings.count()).toBe(0)
+  })
+
+  it('explains why merge stopped when the backup deletes a client with local sharpenings', async () => {
+    const input = {
+      ...legacyBackup, version: 2, data: {
+        ...legacyBackup.data,
+        clients: [{ ...legacyBackup.data.clients[0], guid: 'existing-client' }],
+        sharpenings: [{ ...legacyBackup.data.sharpenings[0], guid: 'local-sharpening' }],
+      },
+    }
+    await restoreBackup(db, parseBackup(JSON.stringify(input)))
+    const before = (await exportBackup(db)).data
+    await renderAt('/backup')
+    await importText(JSON.stringify({ ...input, data: {
+      ...input.data, sharpenings: [],
+      clients: [{ ...input.data.clients[0], deletedAt: date, updatedAt: date, deletedBatchId: 'remote-deletion' }],
+    } }))
+    await click(button(ru.backup.merge))
+    await waitFor(() => expect(host.querySelector('[role=alert]')?.textContent).toBe(ru.backup.mergeBlocked.clientDeletionConflict))
+    expect(button(ru.backup.merge).disabled).toBe(true)
+    expect((await exportBackup(db)).data).toEqual(before)
+  })
+
   it.each(['file', 'browser'] as const)('requires consent to omit an unlinked sharpening from a %s backup', async source => {
     await db.clients.add({ id: 99, name: 'Original', isSelf: false, createdAt: new Date() })
     const unlinked = { id: 18, clientId: 99, knifeBrand: 'Unlinked knife', receivedAt: date, status: 'accepted' }
     const backup = { ...legacyBackup, data: { ...legacyBackup.data, sharpenings: [...legacyBackup.data.sharpenings, unlinked] } }
     const json = JSON.stringify(backup)
     if (source === 'browser') {
-      vi.stubGlobal('navigator', {
-        ...navigator,
-        storage: { getDirectory: async () => ({
-          getFileHandle: async (name: string) => {
-            if (name !== 'apptochite-auto.json') throw new DOMException('Missing', 'NotFoundError')
-            return { getFile: async () => ({ size: json.length, lastModified: Date.parse(date), text: async () => json }) }
-          },
-        }) },
-      })
+      const root = mockOPFS()
+      const directory = await root.getDirectoryHandle('apptochite-auto-separated-photos', { create: true })
+      const handle = await directory.getFileHandle('apptochite-auto-alt.json', { create: true })
+      const writer = await handle.createWritable()
+      await writer.write(json)
+      await writer.close()
+      const { size, lastModified } = await handle.getFile()
+      const marker = await directory.getFileHandle('apptochite-auto-alt.json.commit', { create: true })
+      const markerWriter = await marker.createWritable()
+      await markerWriter.write(JSON.stringify({ size, lastModified, generation: 1 }))
+      await markerWriter.close()
     }
     const router = await renderAt('/backup')
     if (source === 'file') {
@@ -169,7 +510,7 @@ describe('backup screen', () => {
       await waitFor(() => expect(host.textContent).toContain(ru.backup.copyBrowser))
       await click(button(ru.backup.copyRestoreBtn))
     }
-    expect(host.textContent).toContain(ru.backup.unlinkedSummary(1))
+    await waitFor(() => expect(host.textContent).toContain(ru.backup.unlinkedSummary(1)))
     expect(host.textContent).toContain(ru.backup.unlinkedEntry(unlinked.knifeBrand, unlinked.clientId))
     expect(button(ru.backup.merge).disabled).toBe(true)
     expect(button(ru.backup.replaceAll).disabled).toBe(true)
@@ -315,7 +656,7 @@ it('blocks premature acceptance and saves only successful photos in picker order
   expect(convert).toHaveBeenCalledTimes(5)
   await click(button(ru.sharpening.accept))
   await waitFor(() => expect(router.state.location.pathname).toMatch(/^\/sharpenings\/\d+$/))
-  const [sh] = await db.sharpenings.toArray()
+  const [sh] = (await exportBackup(db)).data.sharpenings
   expect(sh.photosBefore).toEqual(['first', '2.jpg', '3.jpg', '4.jpg'])
   expect(sh.photosAfter).toBeUndefined()
 })
@@ -338,13 +679,13 @@ it('preserves both groups on repeat, allows removal while processing and blocks 
   await waitFor(() => expect(button(ru.sharpening.photoLimit).disabled).toBe(true))
   await click(button(ru.common.save))
   const after = ['keep', 'one', 'two', 'three', 'four']
-  expect((await db.sharpenings.get(id))?.photosAfter).toEqual(after)
+  expect((await getSharpeningWithPhotos(db, id))?.photosAfter).toEqual(after)
   await click(host.querySelector<HTMLInputElement>('[role=button] input[type=checkbox]')!)
   await click(host.querySelector<HTMLElement>('[role=button]:has(input[type=checkbox])')!)
   await waitFor(() => expect(router.state.location.pathname).toBe('/sharpenings/new'))
   await click(button(ru.sharpening.accept))
   await waitFor(() => expect(router.state.location.pathname).toMatch(/^\/sharpenings\/\d+$/))
-  const records = await db.sharpenings.toArray()
+  const records = (await exportBackup(db)).data.sharpenings
   expect(records).toHaveLength(2)
   for (const sh of records) expect(sh).toMatchObject({ clientId, photosBefore: before, photosAfter: after })
 })
@@ -362,7 +703,7 @@ it('ignores a late result and stops the batch after changing sharpening', async 
   await act(async () => gate.resolve('late'))
   expect(convert).toHaveBeenCalledTimes(1)
   await click(button(ru.common.save))
-  expect((await db.sharpenings.get(2))?.photosAfter).toEqual(['second'])
+  expect((await getSharpeningWithPhotos(db, 2))?.photosAfter).toEqual(['second'])
   expect((await db.sharpenings.get(1))?.photosAfter).toBeUndefined()
 })
 
@@ -407,7 +748,7 @@ it('removes the intended before photos on two rapid clicks and preserves the oth
   const remove = (name: string) => host.querySelector<HTMLButtonElement>('img[src="' + name + '"] ~ button')!
   await act(async () => { remove('a').click(); remove('b').click() })
   await waitFor(() => expect(host.querySelector('img[src="b"]')).toBeNull())
-  expect(await db.sharpenings.get(1)).toMatchObject({ photosBefore: ['c'], photosAfter: ['after'] })
+  expect(await getSharpeningWithPhotos(db, 1)).toMatchObject({ photosBefore: ['c'], photosAfter: ['after'] })
 })
 
 it('discards late report drawing and releases the preview on close', async () => {

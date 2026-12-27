@@ -1,0 +1,333 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; worker-src blob:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>AppTochite — Оптимизация копии</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f4f3;color:#172e35;font:16px/1.5 system-ui,sans-serif}
+main{width:min(720px,94%);margin:5vh auto}header{display:flex;align-items:center;justify-content:space-between;margin:0 4px 20px;font-weight:720}header span{font-size:13px;color:#226558}
+svg{vertical-align:middle;margin-right:8px}article{border:1px solid #d6e0df;background:white;border-radius:22px;padding:clamp(16px,5vw,36px);box-shadow:0 12px 40px #19323709}
+h1{font-size:clamp(25px,5vw,33px);letter-spacing:-.04em;margin:0;line-height:1.2}
+p{margin:10px 0 20px;color:#52666b}button,a{display:inline-block;font:inherit;font-weight:650;cursor:pointer;background:#106755;color:white;border:0;border-radius:11px;padding:12px 21px;text-decoration:none}
+button:hover,a:hover{background:#094f42}button:focus-visible,a:focus-visible{outline:3px solid #e3a238;outline-offset:3px}
+#pick{padding:24px 12px;border:2px dashed #b6cfca;text-align:center;border-radius:15px;background:#f6faf9;overflow-wrap:anywhere}
+#pick.over{border-color:#106755;background:#ddf6f1}small{display:block;color:#52666b;font-size:14px;margin-top:6px}
+fieldset{padding:0;border:none;margin:23px 0 0;min-width:0}legend{padding:0;font-weight:700;margin-bottom:10px}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+label,.stat{padding:13px;border:1px solid #d6e0df;border-radius:12px;font-size:14px}
+label{cursor:pointer;font-weight:650}label:has(:checked){background:#ecf8f3;border-color:#14816b}input{accent-color:#106755;margin:0 6px 0 0}label small{font-weight:400}
+.stat{border:none;background:#f2f6f6}.stat b{display:block;font-size:21px}
+#stats{margin-top:16px}#panel{margin-top:20px}progress{width:100%;height:13px;accent-color:#106755}
+#actions{display:flex;gap:12px;flex-wrap:wrap;margin-top:18px}#cancel,#again{background:#edf1f2;color:#253f48}
+#msg{white-space:pre-line;overflow-wrap:anywhere}#msg.error{color:#a63619}
+footer,details{font-size:14px;color:#51666b;margin:18px 5px}summary{cursor:pointer;color:#235952;font-weight:650}
+[hidden]{display:none!important}@media(max-width:580px){fieldset .grid{grid-template-columns:1fr}label small{display:inline;margin-left:10px}.stat{padding:7px;font-size:12px}.stat b{font-size:16px}header span{font-size:11px}}
+</style>
+<main>
+<header><div><svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#106755"/><path d="M5 23 16 6l11 17h-5l-6-10-6 10z" fill="#fff"/><path d="M13 23h6l-3-5z" fill="#a2e8cc"/></svg>AppTochite</div><span>● Локально без сети</span></header>
+<article>
+<h1>Уменьшить резервную копию</h1>
+<p>Создайте новый JSON с уменьшенными фото заточек. Исходный файл останется у вас без изменений.</p>
+<div id="pick">
+<button id="choose">Выбрать копию</button>
+<input hidden id="file" type="file" accept=".json,.txt,application/json,text/plain">
+<small>или перетащите сюда JSON либо TXT из AppTochite</small>
+</div>
+<div id="stats" class="grid" hidden>
+<div class="stat">Клиенты<b id="clients"></b></div><div class="stat">Заточки<b id="rows"></b></div><div class="stat">Фото<b id="photos"></b></div>
+</div>
+<fieldset id="options"><legend>Качество фото</legend><div class="grid">
+<label><input name="q" type="radio" value="1600,0.8">Высокое<small>1600 px · 80%</small></label>
+<label><input name="q" type="radio" value="1280,0.7" checked>Оптимальное<small>1280 px · 70%</small></label>
+<label><input name="q" type="radio" value="960,0.6">Компактное<small>960 px · 60%</small></label>
+</div><small>Указаны максимальная длинная сторона и качество JPEG. Сжатие необратимо, мелкие детали могут стать менее чёткими.</small></fieldset>
+<section id="panel" hidden><div id="msg" role="status"></div><progress id="bar" max="100" value="0"></progress></section>
+<div id="actions" hidden><button id="start" hidden>Уменьшить фото</button><button id="cancel" hidden>Остановить</button><a id="save" hidden>Скачать JSON</a><button id="again" hidden>Начать заново</button></div>
+</article>
+<details><summary>Как перенести копию на телефон</summary>
+<ol><li>Откройте этот HTML в Chrome или Edge на компьютере. Выберите резервную копию AppTochite v1 или v2 и дождитесь анализа.</li>
+<li>Выберите режим, нажмите «Уменьшить фото» и скачайте результат под новым именем. Не перезаписывайте исходную копию.</li>
+<li>Проверьте новый JSON на новом устройстве или в отдельном профиле. «Заменить всё» удаляет текущие записи при успешном восстановлении. Сначала сохраните отдельную копию данных устройства.</li>
+<li>Сверьте клиентов, историю и снимки. Даты обновления сохранены, поэтому «Объединить» может оставить старые фотографии.</li></ol>
+</details>
+<footer>Обрабатываются JPEG в полях фото до и после заточки, включая корзину. Аватары и другие форматы сохраняются. Файлы не отправляются в сеть. Закрытие вкладки прерывает обработку.</footer>
+</main>
+<script id="engine" type="text/plain">
+'use strict'
+// Walk UTF-8 bytes in blocks. Only photo token spans may be replaced.
+// Strict validation leaves opaque fields, number spellings and escaped strings intact.
+function check(ok, message='Некорректный или обрезанный JSON. Проверьте исходную копию.') {
+  if (!ok) throw new Error(message)
+}
+const tables = ['clients','sharpenings','stones','steels','knives']
+function* scan(file, stats, notify) {
+  const reader = new FileReaderSync()
+  const decoder = new TextDecoder('utf-8',{fatal:true,ignoreBOM:true})
+  const ids = new Set(), links = new Set(), found = new Set()
+  let block = new Uint8Array(), base = 0, pos = 0
+  function peek() {
+    if (pos >= file.size) return -1
+    if (pos >= base + block.length) {
+      base = pos
+      block = new Uint8Array(reader.readAsArrayBuffer(file.slice(base, base + 1024*1024)))
+      check(block.length)
+      notify(pos)
+    }
+    return block[pos-base]
+  }
+  function space() {
+    let c = peek()
+    while (c===32 || c===10 || c===13 || c===9) { pos++; c=peek() }
+    return c
+  }
+  function token() {
+    const start = pos
+    if (peek()===34) {
+      pos++
+      for (;;) {
+        check(peek()!==-1)
+        let i=pos-base
+        while (i<block.length && block[i]!==34 && block[i]!==92) i++
+        pos=base+i
+        if (block[i]===34) { pos++; break }
+        if (block[i]===92) pos+=2
+      }
+    } else {
+      while (peek()!==-1 && ![44,93,125,32,9,10,13].includes(peek())) pos++
+    }
+    check(pos>start)
+    const bytes = start>=base ? block.subarray(start-base,pos-base)
+      : reader.readAsArrayBuffer(file.slice(start,pos))
+    return JSON.parse(decoder.decode(bytes))
+  }
+  function* value(kind='',depth=0) {
+    check(depth<512,'Слишком сложная вложенность JSON.')
+    const c=space()
+    const object=['root','data','client','row'].includes(kind)
+    if (object) check(c===123,'Неверная структура записей AppTochite.')
+    if (tables.includes(kind) || kind==='photos' || kind==='meta') check(c===91,'В копии отсутствует ожидаемый массив записей.')
+    if (kind==='photo') {
+      check(c===34,'Обнаружено неверное поле фотографии.')
+      const start=pos, src=token()
+      stats.photos++
+      stats.bytes+=pos-start-2
+      yield {start,end:pos,src}
+      return
+    }
+    if (c!==123 && c!==91) return token()
+    const obj=c===123, close=obj?125:93
+    const keys=new Set()
+    let id, clientId, deleted, count=0
+    pos++
+    while (space()!==close) {
+      if (count) { check(space()===44); pos++ }
+      let key, child=''
+      if (obj) {
+        check(space()===34)
+        key=token()
+        check(!keys.has(key),'В JSON есть повторяющиеся ключи. Копия не изменена.')
+        keys.add(key)
+        check(space()===58); pos++
+        if (kind==='root' && key==='data') child='data'
+        if (kind==='data' && [...tables,'meta'].includes(key)) { found.add(key); child=key }
+        if (kind==='row' && (key==='photosBefore'||key==='photosAfter')) child='photos'
+      } else if (kind==='clients') child='client'
+      else if (kind==='sharpenings') child='row'
+      else if (kind==='photos') child='photo'
+      const v=yield* value(child,depth+1)
+      if (kind==='root' && key==='version') stats.version=v
+      if (kind==='root' && key==='exportedAt') stats.date=v
+      if (key==='id') id=v
+      if (key==='clientId') clientId=v
+      if (key==='deletedAt') deleted=v
+      count++
+    }
+    pos++
+    if (kind==='client') {
+      check(Number.isSafeInteger(id) && !ids.has(id),'Неверный или повторяющийся номер клиента.')
+      ids.add(id); stats.clients++
+    }
+    if (kind==='row') {
+      check(Number.isSafeInteger(clientId),'Неверная ссылка на клиента.')
+      if (!deleted) links.add(clientId)
+      stats.rows++
+    }
+  }
+  if (peek()===239) { pos++; check(peek()===187); pos++; check(peek()===191); pos++ }
+  yield* value('root')
+  check(space()===-1)
+  check([1,2].includes(stats.version) && stats.date && tables.every(t=>found.has(t)),
+    'Нужна полная резервная копия AppTochite версии 1 или 2.')
+  for (const id of links) check(ids.has(id),'Есть активные заточки без клиента. Сначала проверьте связи в исходной копии.')
+}
+
+function asDataURL(blob) { return new FileReaderSync().readAsDataURL(blob) }
+async function shrink(src,limit,quality) {
+  const match=/^data:image\/jpe?g;base64,/i.exec(src)
+  if (!match) return {other:true}
+  let bitmap, test, canvas
+  try {
+    const data=src.slice(match[0].length)
+    const bytes=Uint8Array.fromBase64 ? Uint8Array.fromBase64(data) : Uint8Array.from(atob(data),c=>c.charCodeAt(0))
+    if (bytes[0]!==255 || bytes[1]!==216 || bytes[2]!==255) return {failed:true}
+    bitmap=await createImageBitmap(new Blob([bytes],{type:'image/jpeg'}))
+    const scale=Math.min(1,limit/Math.max(bitmap.width,bitmap.height))
+    const w=Math.max(1,Math.round(bitmap.width*scale))
+    const h=Math.max(1,Math.round(bitmap.height*scale))
+    canvas=new OffscreenCanvas(w,h)
+    const ctx=canvas.getContext('2d',{alpha:false})
+    if (!ctx) return {failed:true}
+    ctx.imageSmoothingQuality='high'
+    ctx.drawImage(bitmap,0,0,w,h)
+    bitmap.close()
+    const output=await canvas.convertToBlob({type:'image/jpeg',quality})
+    if (output.type!=='image/jpeg' || !output.size || ctx.isContextLost?.()) return {failed:true}
+    if (output.size>=bytes.length) return {}
+    test=await createImageBitmap(output)
+    if (test.width!==w || test.height!==h) return {failed:true}
+    const photo=asDataURL(output)
+    return photo.length<src.length ? {photo} : {}
+  } catch { return {failed:true} }
+  finally {
+    bitmap?.close(); test?.close()
+    if (canvas) canvas.width=canvas.height=0
+  }
+}
+function empty(){return {photos:0,bytes:0,clients:0,rows:0}}
+let source, original
+function progress(label,pct) { postMessage({type:'progress',label,pct}) }
+async function run({file,limit,quality}) {
+  if (file) {
+    source=file
+    original=empty()
+    for (const _ of scan(file,original,pos=>progress('Проверка исходной копии',100*pos/file.size))) { /* count */ }
+    postMessage({type:'analysis',stats:original})
+    return
+  }
+  check(source && original)
+  const parts=[], stats=empty()
+  let cursor=0, changed=0, failed=0, other=0, saved=0
+  for (const {start,end,src} of scan(source,stats,()=>{})) {
+    progress('Обработка фото '+stats.photos+' из '+original.photos,90*(stats.photos-1)/original.photos)
+    const result=await shrink(src,limit,quality)
+    if (result.failed) failed++
+    if (result.other) other++
+    if (!result.photo) continue
+    const replacement=JSON.stringify(result.photo)
+    // New data URLs are ASCII. All other bytes come directly from the source.
+    parts.push(source.slice(cursor,start), new Blob([replacement]))
+    saved+=end-start-replacement.length
+    cursor=end
+    changed++
+  }
+  parts.push(source.slice(cursor))
+  const output=new Blob(parts,{type:'application/json'})
+  const verified=empty()
+  for (const _ of scan(output,verified,pos=>progress('Проверка новой копии',90+10*pos/output.size))) { /* validate */ }
+  check(['clients','rows','photos','version','date'].every(k=>verified[k]===original[k])
+      && verified.bytes===original.bytes-saved && output.size===source.size-saved,
+      'Результат не прошёл проверку. Используйте исходный файл.')
+  postMessage({type:'done',output,changed,failed,other,saved,total:stats.photos})
+}
+onmessage=e=>run(e.data).catch(err=>{
+  const message=err instanceof SyntaxError || err instanceof TypeError ?
+    'Ошибка чтения JSON. Проверьте формат, кодировку UTF-8 и целостность файла.' :
+    err.name==='Error' ? err.message : 'Не удалось прочитать или собрать копию. Проверьте доступ к файлу, свободное место и память.'
+  postMessage({type:'error',message})
+})
+</script>
+<script>
+'use strict'
+const $=id=>document.getElementById(id)
+const size=n=> n<1024 ? n+' Б' : n<1048576 ? (n/1024).toFixed(1)+' КиБ' : (n/1048576).toFixed(2)+' МиБ'
+let worker, url, input
+function show(text,pct,error=false) {
+  $('panel').hidden=false
+  $('msg').textContent=text
+  $('msg').classList.toggle('error',error)
+  $('bar').hidden=pct==null
+  $('bar').value=pct??0
+}
+function stop() {
+  worker?.terminate()
+  worker=null
+  $('cancel').hidden=true
+  $('again').hidden=false
+  $('start').hidden=true
+}
+function reset() {
+  stop()
+  if (url) URL.revokeObjectURL(url)
+  url=null; input=null
+  $('save').removeAttribute('href')
+  $('file').value=''
+  for (const id of ['panel','actions','stats','save','again']) $(id).hidden=true
+  $('pick').hidden=false
+  $('options').disabled=false
+}
+function error(text) { stop(); show(text,null,true) }
+function analyze(file) {
+  if (!file || input) return
+  input=file
+  $('pick').hidden=true
+  $('actions').hidden=$('cancel').hidden=false
+  show('Проверка исходной копии',0)
+  try {
+    const src=URL.createObjectURL(new Blob([$('engine').textContent],{type:'text/javascript'}))
+    worker=new Worker(src)
+    URL.revokeObjectURL(src)
+    worker.onerror=()=>error('Ошибка обработки. Откройте файл утилиты в актуальном Chrome или Edge на компьютере.')
+    worker.onmessage=({data:d})=>{
+      if (d.type==='error') return error(d.message)
+      if (d.type==='progress') return show(d.label,d.pct)
+      if (d.type==='analysis') {
+        $('stats').hidden=false
+        for (const id of ['clients','rows','photos']) $(id).textContent=d.stats[id].toLocaleString('ru')
+        $('cancel').hidden=true
+        $('again').hidden=false
+        $('start').hidden=!d.stats.photos
+        show(file.name+' · '+size(file.size)+' · v'+d.stats.version+'\n'+
+          (d.stats.photos?'Фото в JSON занимают '+size(d.stats.bytes)+'.':'Фотографий заточек нет. Сжимать нечего.'))
+        return
+      }
+      stop()
+      let text=d.changed ? 'Готово. '+size(file.size)+' → '+size(d.output.size)+
+        '\nЭкономия '+size(d.saved)+' ('+(100*d.saved/file.size).toFixed(1)+'%).' : 'Размер не уменьшился. Оставьте исходный файл.'
+      text+='\nСжато фото: '+d.changed+'. Оставлено без изменений: '+(d.total-d.changed)+'.'
+      if (d.other) text+=' Другой формат: '+d.other+'.'
+      if (d.failed) text+=' Не удалось обработать JPEG: '+d.failed+'. Проверьте их в оригинале.'
+      if (d.changed) {
+        url=URL.createObjectURL(d.output)
+        $('save').href=url
+        $('save').download=file.name.replace(/\.[^.]*$/,'')+'-optimized.json'
+        $('save').hidden=false
+        text+='\nПроверка структуры и связей пройдена. Скачайте новый файл до закрытия страницы.'
+      }
+      show(text,100)
+    }
+    worker.postMessage({file})
+  } catch { error('Браузер не разрешил запуск. Откройте HTML в Chrome или Edge на компьютере.') }
+}
+$('choose').onclick=()=>$('file').click()
+$('file').onchange=e=>analyze(e.target.files[0])
+$('start').onclick=()=>{
+  const [limit,quality]=document.querySelector('input[name=q]:checked').value.split(',').map(Number)
+  $('options').disabled=true
+  $('start').hidden=$('again').hidden=true
+  $('cancel').hidden=false
+  show('Подготовка',0)
+  worker.postMessage({limit,quality})
+}
+$('again').onclick=reset
+$('cancel').onclick=()=>{reset();show('Обработка остановлена. Исходный файл не изменён.')}
+for (const name of ['dragover','drop']) window.addEventListener(name,e=>e.preventDefault())
+$('pick').ondragover=()=>$('pick').classList.add('over')
+$('pick').ondragleave=()=>$('pick').classList.remove('over')
+$('pick').ondrop=e=>{
+  $('pick').classList.remove('over')
+  if (e.dataTransfer.files.length===1) analyze(e.dataTransfer.files[0])
+  else show('Выберите один файл.',null,true)
+}
+</script>
+</html>

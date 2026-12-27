@@ -3,6 +3,7 @@ import { useState, useEffect, useRef, useMemo } from 'react'
 import { useNavigate, useParams, useSearchParams, useLocation } from 'react-router-dom'
 import { useLiveQuery } from 'dexie-react-hooks'
 import { db, type SharpeningStone } from '../../db/instance'
+import { getSharpeningPhotoTable, getSharpeningWithPhotos, modifySharpeningWithPhotos, writeSharpening } from '../../db/sharpeningPhotos'
 import { fromFepa, fromJis, fromMk, fromMicrons } from '../../data/gritTable'
 import { useToast } from '../../components/Toast/ToastContext'
 import { useCamera } from '../../hooks/useCamera'
@@ -462,7 +463,7 @@ function SharpeningFormContent() {
   useEffect(() => {
     if (!id) return
     let cancelled = false
-    db.sharpenings.get(Number(id)).then(sh => {
+    getSharpeningWithPhotos(db, Number(id)).then(sh => {
       if (cancelled) return
       if (!sh) { navigate('/', { replace: true }); return }
       if (sh.deletedAt) { navigate('/', { replace: true }); return }
@@ -527,8 +528,10 @@ function SharpeningFormContent() {
     }
 
     try {
+      const photoTable = getSharpeningPhotoTable(db)
+      const acceptanceTables = [db.knives, db.steels, db.sharpenings, ...(photoTable ? [photoTable] : [])]
       if (isEdit) {
-        await db.transaction('rw', [db.knives, db.steels, db.sharpenings], async () => {
+        await db.transaction('rw', acceptanceTables, async () => {
           const addIfMissing = async <T,>(value: string, existing: string[], add: (v: string) => Promise<T>) => {
             const v = value.trim()
             if (!v) return
@@ -539,7 +542,7 @@ function SharpeningFormContent() {
           await addIfMissing(steel, steelSuggestions, v =>
             db.steels.add({ name: v, isCustom: true, updatedAt: now })
           )
-          await db.sharpenings.update(Number(id), receptionFields)
+          await modifySharpeningWithPhotos(db, Number(id), receptionFields)
         })
         if (opts.voiceTriggered) showToast(t.sharpening.voice.savedVoice)
         navigate(`/sharpenings/${id}`, { replace: true })
@@ -553,7 +556,7 @@ function SharpeningFormContent() {
           photosAfter: repeatPhotosAfter.length ? repeatPhotosAfter : undefined,
           status: 'accepted' as const,
         }
-        const savedId = await db.transaction('rw', [db.knives, db.steels, db.stones, db.sharpenings], async () => {
+        const savedId = await db.transaction('rw', [...acceptanceTables, db.stones], async () => {
           const addIfMissing = async <T,>(value: string, existing: string[], add: (v: string) => Promise<T>) => {
             const v = value.trim()
             if (!v) return
@@ -582,7 +585,7 @@ function SharpeningFormContent() {
               }
             }
           }
-          return Number(await db.sharpenings.add(acceptanceData))
+          return writeSharpening(db.sharpenings, photoTable, acceptanceData, 'add')
         })
         track('sharpening_created', {
           repeat: !!repeat,

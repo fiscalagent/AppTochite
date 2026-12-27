@@ -1,7 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import Dexie from 'dexie'
 import { AppTochiteDB, type Client, type Sharpening } from '../db/db'
-import { mergeBackup, restoreBackup, exportBackup, type BackupFile } from './backup'
+import { checkBackupMerge, mergeBackup, restoreBackup, exportBackup, type BackupFile } from './backup'
+import { parseBackup } from './backupImport'
 import { uuid } from './uuid'
 
 function makeDB(name?: string): AppTochiteDB {
@@ -101,11 +102,11 @@ describe('mergeBackup — кросс-устройственный merge по gui
     expect(await db.clients.count()).toBe(1) // дубля нет
   })
 
-  it('«Я» другого устройства мапится на локального «Я», а не дублируется', async () => {
+  it.each([undefined, 'file-self-guid'])('«Я» сопоставляется по isSelf (guid=%s)', async guid => {
     await db.clients.put({ id: 1, guid: uuid(), name: 'Я', isSelf: true, createdAt: D('2026-01-01'), updatedAt: D('2026-01-01') })
 
     const backup = makeBackup({
-      clients: [{ id: 1, guid: uuid(), name: 'Я', isSelf: true, avatar: 'data:img', createdAt: D('2026-01-01'), updatedAt: D('2026-06-01') }],
+      clients: [{ id: 1, guid, name: 'Я', isSelf: true, avatar: 'data:img', createdAt: D('2026-01-01'), updatedAt: D('2026-06-01') }],
       sharpenings: [{ id: 7, guid: uuid(), clientId: 1, knifeBrand: 'Cerax', receivedAt: D('2026-02-02'), status: 'accepted', updatedAt: D('2026-06-01') }],
     })
     await mergeBackup(db, backup)
@@ -117,15 +118,93 @@ describe('mergeBackup — кросс-устройственный merge по gui
     expect(sh!.clientId).toBe(selfs[0].id)        // заточка указывает на локального «Я»
   })
 
-  it('легаси-файл без guid: merge по id работает как раньше', async () => {
-    await db.clients.put({ id: 2, guid: uuid(), name: 'Старый', isSelf: false, createdAt: D('2026-01-01'), updatedAt: D('2026-01-01') })
+  it.each(['file', 'device'])('отклоняет несколько клиентов «Я» (%s)', async side => {
+    const self = { name: 'Я', isSelf: true, createdAt: D('2026-01-01') }
+    const duplicates = [{ ...self, id: 1 }, { ...self, id: 2, deletedAt: D('2026-06-01') }]
+    const initial = side === 'device' ? duplicates : [duplicates[0]]
+    await db.clients.bulkAdd(initial)
+    const input = makeBackup({ clients: side === 'file' ? duplicates : [duplicates[0]] })
+    await expect(checkBackupMerge(db, input)).rejects.toMatchObject({ reason: 'ambiguousSelf' })
+    await expect(mergeBackup(db, input)).rejects.toMatchObject({ reason: 'ambiguousSelf' })
+    expect(await db.clients.toArray()).toEqual(initial)
+  })
 
-    const backup = makeBackup({
-      clients: [{ id: 2, name: 'Старый (обновлён)', isSelf: false, createdAt: D('2026-01-01'), updatedAt: D('2026-06-01') } as Client],
+  it.each([
+    { clientId: 2, sharpeningId: 3, deleted: false },
+    { clientId: 2, sharpeningId: 4, deleted: false },
+    { clientId: 2, sharpeningId: 4, deleted: true },
+    { clientId: 5, sharpeningId: 3, deleted: false },
+    { clientId: 5, sharpeningId: 3, deleted: true },
+  ])('отклоняет JSON v1 с коллизией ($clientId, $sharpeningId, deleted=$deleted)', async ({ clientId, sharpeningId, deleted }) => {
+    const date = D('2026-01-01')
+    const newer = D('2026-06-01')
+    await restoreBackup(db, makeBackup({
+      clients: [{ id: 2, name: 'Устройство', isSelf: false, createdAt: date, updatedAt: date, avatar: 'local-avatar' }],
+      sharpenings: [{ id: 3, clientId: 2, knifeBrand: 'Mora', receivedAt: date, status: 'accepted', photosBefore: ['local-photo'] }],
+      steels: [{ id: 1, name: '95Х18', isCustom: true, updatedAt: date }],
+      meta: [{ key: 'seedVersion', value: 1 }],
+    }))
+    const before = await Promise.all(db.tables.map(table => table.toArray()))
+    const timestamps = { updatedAt: newer, ...(deleted ? { deletedAt: newer, deletedBatchId: 'from-file' } : {}) }
+    const input = makeBackup({
+      clients: [{ id: clientId, name: 'Из копии', isSelf: false, createdAt: date, ...timestamps }],
+      sharpenings: [{ id: sharpeningId, clientId, knifeBrand: 'Opinel', receivedAt: date, status: 'accepted', ...timestamps }],
+      steels: [{ id: 1, name: '95x18', isCustom: false, updatedAt: newer }],
+      meta: [{ key: 'fromFile', value: true }],
     })
-    const stats = await mergeBackup(db, backup)
-    expect(stats.updated).toBe(1)
-    expect((await db.clients.get(2))!.name).toBe('Старый (обновлён)')
+    const backup = parseBackup(JSON.stringify({ ...input, version: 1 }))
+    await expect(checkBackupMerge(db, backup)).rejects.toMatchObject({ reason: 'legacyIdCollision' })
+    await expect(mergeBackup(db, backup)).rejects.toMatchObject({ reason: 'legacyIdCollision' })
+    expect(await Promise.all(db.tables.map(table => table.toArray()))).toEqual(before)
+  })
+
+  it('резервирует свободные ID легаси-записей до вставок с автоинкрементными ключами', async () => {
+    const date = D('2026-01-01')
+    const client = { id: 1, name: 'Local', isSelf: false, createdAt: date }
+    const row: Sharpening = { id: 1, clientId: 1, knifeBrand: 'Local', status: 'accepted', receivedAt: date }
+    await restoreBackup(db, makeBackup({ clients: [client], sharpenings: [row] }))
+    const input = makeBackup({
+      clients: [{ ...client, guid: 'new-client' }, { ...client, id: 2, name: 'Legacy' }],
+      sharpenings: [{ ...row, guid: 'new-sharpening' }, { ...row, id: 2, clientId: 2, knifeBrand: 'Legacy' }],
+    })
+    const legacy = parseBackup(JSON.stringify({ ...input, version: 1 }))
+    await expect(checkBackupMerge(db, legacy)).resolves.toBeUndefined()
+    expect(await mergeBackup(db, legacy)).toMatchObject({ added: 4 })
+    expect(await db.clients.get(2)).toMatchObject({ name: 'Legacy', guid: expect.any(String) })
+    expect(await db.sharpenings.get(2)).toMatchObject({ clientId: 2, knifeBrand: 'Legacy', guid: expect.any(String) })
+    expect((await db.sharpenings.where('guid').equals('new-sharpening').first())?.clientId)
+      .toBe((await db.clients.where('guid').equals('new-client').first())?.id)
+    const before = await Promise.all(db.tables.map(table => table.toArray()))
+    await expect(mergeBackup(db, legacy)).rejects.toMatchObject({ reason: 'legacyIdCollision' })
+    expect(await Promise.all(db.tables.map(table => table.toArray()))).toEqual(before)
+  })
+
+  it('повторно проверяет коллизии после предпросмотра, включая занятый ID заточки в корзине', async () => {
+    const date = D('2026-01-01')
+    const client = { id: 1, name: 'Local', isSelf: false, createdAt: date }
+    const row: Sharpening = { id: 1, clientId: 1, knifeBrand: 'Local', status: 'accepted', receivedAt: date, photosBefore: ['before'] }
+    await restoreBackup(db, makeBackup({
+      clients: [client], sharpenings: [row],
+      steels: [{ id: 1, name: '95Х18', isCustom: false }],
+      meta: [{ key: 'seedVersion', value: 1 }],
+    }))
+    const incoming = makeBackup({
+      clients: [{ ...client, id: 2, name: 'Legacy' }],
+      sharpenings: [{ ...row, id: 2, clientId: 2, knifeBrand: 'Legacy', photosBefore: ['incoming'] }],
+      steels: [{ id: 2, name: '40Х13', isCustom: true }],
+      meta: [{ key: 'incoming', value: true }],
+    })
+    const legacy = parseBackup(JSON.stringify({ ...incoming, version: 1 }))
+    await expect(checkBackupMerge(db, legacy)).resolves.toBeUndefined()
+    const other = makeDB(db.name)
+    try {
+      await other.sharpenings.add({ ...row, id: 2, guid: 'other-tab', deletedAt: date, deletedBatchId: 'trash' })
+    } finally {
+      other.close()
+    }
+    const before = await Promise.all(db.tables.map(table => table.toArray()))
+    await expect(mergeBackup(db, legacy)).rejects.toMatchObject({ reason: 'legacyIdCollision' })
+    expect(await Promise.all(db.tables.map(table => table.toArray()))).toEqual(before)
   })
 
   it('tombstone-sticky сохраняется при guid-сопоставлении', async () => {
@@ -173,9 +252,9 @@ describe('restoreBackup — guid для легаси-записей', () => {
       clients: [{ id: 1, name: 'Я', isSelf: true, createdAt: D('2026-01-01') } as Client],
       sharpenings: [{ id: 1, clientId: 1, knifeBrand: 'X', receivedAt: D('2026-01-02'), status: 'accepted' } as Sharpening],
     })
-    await restoreBackup(db, backup)
+    await restoreBackup(db, parseBackup(JSON.stringify({ ...backup, version: 1 })))
     expect((await db.clients.get(1))!.guid).toBeTruthy()
-    expect((await db.sharpenings.get(1))!.guid).toBeTruthy()
+    expect(await db.sharpenings.get(1)).toMatchObject({ clientId: 1, guid: expect.any(String) })
   })
 })
 

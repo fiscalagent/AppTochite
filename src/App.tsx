@@ -3,7 +3,7 @@ import { RouterProvider } from 'react-router-dom'
 import { router } from './router'
 import { ToastProvider } from './components/Toast/ToastContext'
 import { AutoBackupProvider } from './contexts/AutoBackupContext'
-import { finishLaunch } from './utils/launchGuard'
+import { launchCheckpoint, markLaunch } from './utils/launchGuard'
 import { LocaleProvider } from './i18n'
 import BackupReminder from './components/BackupReminder/BackupReminder'
 import StorageWarning from './components/StorageWarning/StorageWarning'
@@ -56,7 +56,8 @@ export default function App() {
 
   useEffect(() => {
     if (import.meta.env.MODE !== 'capacitor') return
-    const timer = window.setTimeout(finishLaunch, 12_000)
+    markLaunch('ui')
+    const timer = window.setTimeout(() => launchCheckpoint('interface'), 12_000)
     return () => window.clearTimeout(timer)
   }, [])
 

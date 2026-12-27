@@ -91,8 +91,9 @@ function parseChangelog(ver) {
   }
 
   const lines = md.split('\n')
-  const results = []
+  const items = []
   let inTarget = false
+  let item = null
 
   for (const line of lines) {
     // Заголовок версии: минор/патч идут как `## [x.y.z]` (h2), а МАЖОР —
@@ -106,17 +107,23 @@ function parseChangelog(ver) {
       continue
     }
     if (!inTarget) continue
-    if (line.startsWith('### ')) continue // пропускаем заголовки секций
-
-    if (line.startsWith('* ') || line.startsWith('- ')) {
-      let text = line.slice(2).trim()
-      // убираем ссылку на коммит: ([](url)) или ([abc1234](url))
-      text = text.replace(/\s*\(\[.*?\]\([^)]*\)\)\s*$/, '').trim()
-      // убираем **scope:** если есть
-      text = text.replace(/^\*\*[^*]+\*\*:\s*/, '').trim()
-      if (text) results.push(text)
+    if (!line.trim() || line.startsWith('#')) {
+      item = null
+    } else if (line.startsWith('* ') || line.startsWith('- ')) {
+      item = [line.slice(2).trim()]
+      items.push(item)
+    } else if (item) {
+      // semantic-release может перенести продолжение пункта на новую строку.
+      item.push(line.trim())
     }
   }
+
+  const results = items.map(parts => parts.join(' ')
+    .replace(/\s*\(\[.*?\]\([^)]*\)\)\s*$/, '')
+    .replace(/^\*\*[^*]+:\*\*\s*/, '')
+    .replace(/^\*\*[^*]+\*\*:\s*/, '')
+    .trim())
+    .filter(Boolean)
 
   return results.length > 0 ? results : ['Исправления и улучшения']
 }

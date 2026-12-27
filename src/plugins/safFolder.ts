@@ -1,4 +1,6 @@
 import { registerPlugin } from '@capacitor/core'
+import { Directory, Encoding, Filesystem } from '@capacitor/filesystem'
+import { uuid } from '../utils/uuid'
 
 // Нативный SAF-плагин (только APK, реализация в android/.../SafFolderPlugin.java).
 // Пишет папочный бэкап в выбранную пользователем через системный пикер папку —
@@ -7,10 +9,12 @@ import { registerPlugin } from '@capacitor/core'
 export interface SafFolderPlugin {
   /** Открывает системный пикер папки; возвращает persistable tree Uri и имя. Reject 'CANCELLED' при отмене. */
   pickFolder(): Promise<{ uri: string; name: string }>
-  /** Пишет (перезаписывает) текстовый файл name в папке treeUri. */
-  writeFile(opts: { treeUri: string; name: string; data: string }): Promise<{ uri: string }>
-  /** Читает файл name; reject 'NOT_FOUND' если файла нет, 'NO_PERMISSION' если доступ утрачен. */
-  readFile(opts: { treeUri: string; name: string }): Promise<{ data: string }>
+  /** Открывает диалог сохранения stones.csv и записывает выбранный документ. */
+  saveStonesCsv(opts: { cacheName: string }): Promise<{ saved: boolean }>
+  /** Публикует файл из кэша приложения с сохранением предыдущей копии. */
+  publishBackup(opts: { treeUri: string; cacheName: string }): Promise<void>
+  /** Копирует файл из папки в кэш приложения. Вызывающий код удаляет файл после чтения. */
+  stageBackupForRead(opts: { treeUri: string; name: string; cacheName: string }): Promise<{ uri: string }>
   /** Метаданные файла; reject 'NOT_FOUND' если файла нет. */
   stat(opts: { treeUri: string; name: string }): Promise<{ size: number; mtime: number }>
   /** Держится ли ещё persistable-доступ к папке на запись. */
@@ -25,3 +29,15 @@ export interface SafFolderPlugin {
 }
 
 export const SafFolder = registerPlugin<SafFolderPlugin>('SafFolder')
+
+export async function saveStonesCsv(csv: string): Promise<boolean> {
+  const cache = { path: `saf-stones-${uuid()}.csv`, directory: Directory.Cache }
+  try {
+    await Filesystem.writeFile({ ...cache, data: csv, encoding: Encoding.UTF8 })
+    const result = await SafFolder.saveStonesCsv({ cacheName: cache.path })
+    return result.saved
+  } catch (error) {
+    await Filesystem.deleteFile(cache).catch(() => {})
+    throw error
+  }
+}
