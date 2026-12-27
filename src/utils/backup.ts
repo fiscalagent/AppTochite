@@ -7,7 +7,7 @@ import { queryDirectoryPermission, requestDirectoryPermission, pickDirectory } f
 import { normSteel } from './steelMatch'
 import { uuid } from './uuid'
 import { track } from '../services/analytics'
-import { commitOPFSBackup, openOPFSBackupDirectory, getCommittedOPFSFile, getOPFSBackupDirectory, OPFSVerificationError, readCommittedOPFSFiles, withOPFSBackupLock, writeOPFSFile } from './opfsBackupFile'
+import { commitOPFSBackup, openOPFSBackupDirectory, getCommittedOPFSFile, getOPFSBackupDirectory, OPFSVerificationError, readCommittedOPFSFiles, withOPFSBackupLock, writeOPFSFile, type OPFSSlotFailure } from './opfsBackupFile'
 import { AUTO_BACKUP_STORES, createAutoBackupSnapshot } from './autoBackupSnapshot'
 import { CURRENT_SCHEMA_VERSION } from '../db/db'
 import { assembleSharpeningPhotos, getSharpeningPhotoTable, photosForSharpening, SHARPENING_PHOTOS_SCHEMA_VERSION, writeSharpening, type SharpeningPhoto, type StoredSharpening } from '../db/sharpeningPhotos'
@@ -158,6 +158,8 @@ const OPFS_LAST_MODIFIED_KEY = 'autoBackupOpfsLastModified'
 const DAILY_PREFIX = 'apptochite-daily-'
 const DAILY_FILENAME_KEY = 'dailyBackupFilename'
 const LAST_AUTO_DATE_KEY = 'lastAutoBackupDate'
+const OPFS_DAILY_ERROR_KEY = 'autoBackupOpfsDailyError'
+const OPFS_CURRENT_ERROR_KEY = 'autoBackupOpfsCurrentError'
 
 function ymd(date: Date): string {
   return date.toISOString().slice(0, 10)
@@ -186,23 +188,23 @@ async function rotateDailyIfNeeded(
   root: FileSystemDirectoryHandle,
   database: AppTochiteDB,
   autoDirectory: FileSystemDirectoryHandle,
-): Promise<void> {
+): Promise<boolean> {
   const today = ymd(new Date())
-  const lastAutoEntry = await database.settings.get(LAST_AUTO_DATE_KEY)
-  const lastAutoDate = lastAutoEntry ? (lastAutoEntry.value as string) : null
-  if (lastAutoDate == null || lastAutoDate >= today) return
-
-  const autoContent = await getCommittedOPFSFile(autoDirectory)
-  if (!autoContent) return
-
-  const newName = dailyFilename(lastAutoDate)
   const currentName = await getDailyFilename(database)
-  if (currentName === newName) return
-  await writeOPFSFile(root, newName, autoContent)
-  await setDailyFilename(database, newName)
-  if (currentName && currentName !== newName) {
-    try { await root.removeEntry(currentName) } catch { /* already gone */ }
+  const currentDay = currentName ? parseDailyDate(currentName) : null
+  for await (const autoContent of readCommittedOPFSFiles(autoDirectory)) {
+    // После частичного успеха снимок нужного дня может остаться в предыдущем слоте.
+    const snapshotDay = ymd(new Date(autoContent.lastModified))
+    if (snapshotDay >= today || (currentDay && snapshotDay <= currentDay)) continue
+    const newName = dailyFilename(snapshotDay)
+    await writeOPFSFile(root, newName, autoContent)
+    await setDailyFilename(database, newName)
+    if (currentName && currentDay) {
+      try { await root.removeEntry(currentName) } catch { /* Новая копия уже подтверждена. */ }
+    }
+    return true
   }
+  return false
 }
 
 async function getAutoBackupFileStamp(
@@ -509,40 +511,53 @@ export async function createPreRestoreSnapshot(database: AppTochiteDB): Promise<
   }
 }
 
-async function* preRestoreFiles() {
+type PreRestoreReadFailure = OPFSSlotFailure | 'missing' | 'storage'
+
+async function* preRestoreFiles(onSkipped: (reason: OPFSSlotFailure) => void) {
   const root = await navigator.storage.getDirectory()
+  let directory: FileSystemDirectoryHandle | undefined
   try {
-    const directory = await root.getDirectoryHandle(PRE_RESTORE_DIRECTORY)
-    yield* readCommittedOPFSFiles(directory, false)
+    directory = await root.getDirectoryHandle(PRE_RESTORE_DIRECTORY)
   } catch (error) {
     if (!(error instanceof DOMException) || error.name !== 'NotFoundError') throw error
   }
-  const legacy = await (await root.getFileHandle(PRE_RESTORE_FILENAME)).getFile()
-  if (legacy.size) yield legacy
+  if (directory) yield* readCommittedOPFSFiles(directory, false, onSkipped)
+  try {
+    const legacy = await (await root.getFileHandle(PRE_RESTORE_FILENAME)).getFile()
+    if (legacy.size) yield legacy
+    else onSkipped('invalid')
+  } catch (error) {
+    if (!(error instanceof DOMException) || error.name !== 'NotFoundError') onSkipped('unreadable')
+  }
 }
 
-export async function readPreRestoreSnapshot(reportInvalid = false): Promise<BackupFile | null> {
+type PreRestoreReadResult<T> =
+  | ({ status: 'opened'; meta: PreRestoreSnapshotMeta; fallback: OPFSSlotFailure | null } & T)
+  | { status: 'error'; reason: PreRestoreReadFailure }
+
+async function scanPreRestoreFiles<T>(open: (file: File) => T | Promise<T>): Promise<PreRestoreReadResult<T>> {
+  let fallback: OPFSSlotFailure | null = null
+  const onSkipped = (reason: OPFSSlotFailure) => { fallback ??= reason }
   try {
-    for await (const file of preRestoreFiles()) {
+    for await (const file of preRestoreFiles(onSkipped)) {
       try {
-        return parseBackup(await file.text(), true)
+        return { status: 'opened', meta: { date: new Date(file.lastModified), size: file.size }, fallback, ...await open(file) }
       } catch (error) {
-        if (reportInvalid && error instanceof BackupValidationError) throw error
+        onSkipped(error instanceof BackupValidationError ? 'invalid' : 'unreadable')
       }
     }
-  } catch (error) {
-    if (reportInvalid && error instanceof BackupValidationError) throw error
+  } catch {
+    return { status: 'error', reason: 'storage' }
   }
-  return null
+  return { status: 'error', reason: fallback ?? 'missing' }
 }
 
-export async function getPreRestoreSnapshotMeta(): Promise<PreRestoreSnapshotMeta | null> {
-  try {
-    for await (const file of preRestoreFiles()) {
-      return { date: new Date(file.lastModified), size: file.size }
-    }
-  } catch { /* Хранилище недоступно. */ }
-  return null
+export function readPreRestoreSnapshot() {
+  return scanPreRestoreFiles(async file => ({ backup: parseBackup(await file.text()) }))
+}
+
+export function getPreRestoreSnapshotMeta() {
+  return scanPreRestoreFiles(() => ({}))
 }
 
 // ─── Heal folder backup ───────────────────────────────────────────────────────
@@ -625,27 +640,49 @@ function errDetail(e: unknown): string {
 // Доступность OPFS в APK зависит от WebView устройства. Контекст автобэкапа
 // продолжает работу с другими местами хранения даже при ошибке OPFS.
 export async function performOPFSBackup(database: AppTochiteDB): Promise<void> {
-  if (!navigator.storage?.getDirectory) {
-    track('opfs_unsupported').catch(() => {})
-    throw new Error('OPFS unsupported: navigator.storage.getDirectory is missing')
-  }
+  await withOPFSBackupLock(async () => {
+    try {
+      if (!navigator.storage?.getDirectory) {
+        track('opfs_unsupported').catch(() => {})
+        throw new Error('OPFS unsupported: navigator.storage.getDirectory is missing')
+      }
+      const root = await navigator.storage.getDirectory()
+      const autoDirectory = await getOPFSBackupDirectory(root, Boolean(getSharpeningPhotoTable(database)))
+      try {
+        if (await rotateDailyIfNeeded(root, database, autoDirectory)) {
+          await database.settings.delete(OPFS_DAILY_ERROR_KEY).catch(() => {})
+        }
+      } catch (error) {
+        await recordOPFSBackupError(database, OPFS_DAILY_ERROR_KEY, error)
+      }
 
-  try {
-    await withOPFSBackupLock(() => saveOPFSBackup(database))
-  } catch (e) {
-    if (!(e instanceof Error) || !e.message.includes('DB appears empty')) {
-      track('opfs_backup_error', { detail: errDetail(e) }).catch(() => {})
+      await saveCurrentOPFSBackup(database, autoDirectory)
+      await database.settings.delete(OPFS_CURRENT_ERROR_KEY).catch(() => {})
+    } catch (error) {
+      if (!(error instanceof Error) || !error.message.includes('DB appears empty')) {
+        await recordOPFSBackupError(database, OPFS_CURRENT_ERROR_KEY, error)
+      }
+      throw error
     }
-    throw e
+  })
+}
+
+async function recordOPFSBackupError(database: AppTochiteDB, key: string, error: unknown) {
+  const detail = errDetail(error)
+  const value = error instanceof DOMException ? `${error.name}: ${detail}` : detail
+  track('opfs_backup_error', { detail, operation: key === OPFS_DAILY_ERROR_KEY ? 'daily' : 'current' }).catch(() => {})
+  await database.settings.put({ key, value }).catch(() => {})
+}
+
+export async function getOPFSBackupErrors(database: AppTochiteDB) {
+  const [daily, current] = await database.settings.bulkGet([OPFS_DAILY_ERROR_KEY, OPFS_CURRENT_ERROR_KEY])
+  return {
+    daily: typeof daily?.value === 'string' ? daily.value : null,
+    current: typeof current?.value === 'string' ? current.value : null,
   }
 }
 
-async function saveOPFSBackup(database: AppTochiteDB): Promise<void> {
-  const root = await navigator.storage.getDirectory()
-  const autoDirectory = await getOPFSBackupDirectory(root, Boolean(getSharpeningPhotoTable(database)))
-
-  await rotateDailyIfNeeded(root, database, autoDirectory)
-
+async function saveCurrentOPFSBackup(database: AppTochiteDB, autoDirectory: FileSystemDirectoryHandle): Promise<void> {
   const sigEntry = await database.settings.get(OPFS_LAST_SIG_KEY)
   const signature = typeof sigEntry?.value === 'string' && sigEntry.value.startsWith('content-v1:')
     ? (await scanAutoBackup(database, false))?.signature ?? null
@@ -667,16 +704,17 @@ async function saveOPFSBackup(database: AppTochiteDB): Promise<void> {
     const snapshot = await scanAutoBackup(database, true)
     if (!snapshot?.file) throw new Error('OPFS backup aborted: DB appears empty')
     const stamp = await commitOPFSBackup(autoDirectory, snapshot.file)
+    const savedAt = new Date(stamp.lastModified)
 
     await database.settings.bulkPut([
       { key: OPFS_LAST_SIG_KEY, value: snapshot.signature },
       { key: OPFS_LAST_SIZE_KEY, value: stamp.size },
       { key: OPFS_LAST_MODIFIED_KEY, value: stamp.lastModified },
+      { key: LAST_AUTO_DATE_KEY, value: ymd(savedAt) },
+      { key: 'lastBackupAt', value: savedAt.toISOString() },
     ])
   }
 
-  await database.settings.put({ key: LAST_AUTO_DATE_KEY, value: ymd(new Date()) })
-  await updateLastBackupAt(database)
   writeSentinel(database).catch(() => {})
 }
 
@@ -833,6 +871,7 @@ export interface MergeStats {
   added: number
   updated: number
   skipped: number
+  keptClients?: number
 }
 
 function newerInFile<T extends { id?: number; updatedAt?: Date }>(device: T, file: T): boolean {
@@ -917,12 +956,24 @@ async function mergeRefTable<T extends { id?: number; updatedAt?: Date }>(
   }
 }
 
-export class BackupMergeConflict extends Error {
-  readonly reason: 'legacyIdCollision' | 'ambiguousSelf'
+interface MergeConflictClient {
+  id: number
+  name: string
+}
 
-  constructor(reason: BackupMergeConflict['reason']) {
+export class BackupMergeConflict extends Error {
+  readonly reason: 'legacyIdCollision' | 'ambiguousSelf' | 'clientDeletionConflict'
+  readonly keepClientIds: readonly number[]
+  readonly clients: readonly MergeConflictClient[]
+
+  constructor(
+    reason: BackupMergeConflict['reason'], keepClientIds: readonly number[] = [],
+    clients: readonly MergeConflictClient[] = [],
+  ) {
     super(reason)
     this.reason = reason
+    this.keepClientIds = keepClientIds
+    this.clients = clients
   }
 }
 
@@ -956,6 +1007,7 @@ export async function checkBackupMerge(database: AppTochiteDB, backup: BackupFil
 
 export async function mergeBackup(
   database: AppTochiteDB, input: BackupFile, checkCurrent?: () => Promise<void>,
+  keepClientIds: readonly number[] = [],
 ): Promise<MergeStats> {
   const backup = validateBackup(input)
   const stats: MergeStats = { added: 0, updated: 0, skipped: 0 }
@@ -970,6 +1022,9 @@ export async function mergeBackup(
       // ── Клиенты ────────────────────────────────────────────────────────────
       // fileId → deviceId для всех клиентов из файла (нужно заточкам ниже).
       const clientIdMap = new Map<number, number>()
+      const deletedClients = new Map<number, { fileId?: number; previousName?: string }>()
+      const approved = new Set(keepClientIds)
+      const skippedClientDeletions = new Map<number, { batchId?: string; client: MergeConflictClient }>()
       // Занимаем свободные входные ID до выдачи автоинкрементных ключей.
       const remappedClients: (Client & { id: number })[] = []
 
@@ -986,11 +1041,25 @@ export async function mergeBackup(
         if (device?.id != null) {
           clientIdMap.set(fileClient.id, device.id)
           if (shouldTakeFileSoftDeletable(device, fileClient)) {
+            if (fileClient.deletedAt && !device.deletedAt && approved.has(fileClient.id)) {
+              skippedClientDeletions.set(fileClient.id, {
+                batchId: fileClient.deletedBatchId,
+                client: { id: device.id, name: device.name },
+              })
+              stats.skipped++
+              continue
+            }
             await database.clients.put({
               ...fileClient,
               id: device.id,
               guid: device.guid ?? fileClient.guid ?? uuid(),
             })
+            if (fileClient.deletedAt) {
+              deletedClients.set(device.id, {
+                fileId: device.deletedAt ? undefined : fileClient.id,
+                previousName: device.name,
+              })
+            }
             stats.updated++
           } else {
             stats.skipped++
@@ -1002,6 +1071,7 @@ export async function mergeBackup(
           } else {
             await database.clients.add(record)
             clientIdMap.set(fileClient.id, fileClient.id)
+            if (record.deletedAt) deletedClients.set(fileClient.id, {})
           }
           stats.added++
         }
@@ -1009,12 +1079,18 @@ export async function mergeBackup(
       for (const record of remappedClients) {
         const newId = Number(await database.clients.add({ ...record, id: undefined }))
         clientIdMap.set(record.id, newId)
+        if (record.deletedAt) deletedClients.set(newId, {})
       }
 
       // ── Заточки ────────────────────────────────────────────────────────────
       const remappedSharpenings: Sharpening[] = []
       for (const fileSh of backup.data.sharpenings) {
         if (fileSh.id == null) continue
+        const skippedBatch = skippedClientDeletions.get(fileSh.clientId)?.batchId
+        if (fileSh.deletedAt && skippedBatch && fileSh.deletedBatchId === skippedBatch) {
+          stats.skipped++
+          continue
+        }
         const mappedClientId = clientIdMap.get(fileSh.clientId)
         let device: Sharpening | undefined
         if (fileSh.guid) {
@@ -1065,6 +1141,28 @@ export async function mergeBackup(
           if (!existing) await database.meta.put(entry)
         }
       }
+
+      // Check the final local links after GUID remapping and last-write-wins.
+      const conflicts: MergeConflictClient[] = []
+      const keepIds = [...skippedClientDeletions.keys()]
+      let canKeepClients = true
+      for (const [id, { fileId, previousName }] of deletedClients) {
+        const client = await database.clients.get(id)
+        if (!client?.deletedAt) continue
+        const active = await database.sharpenings.where('clientId').equals(id).and(row => !row.deletedAt).first()
+        if (!active) continue
+        conflicts.push({ id, name: previousName ?? client.name })
+        if (fileId === undefined) canKeepClients = false
+        else keepIds.push(fileId)
+      }
+      if (conflicts.length) {
+        const clients = new Map(conflicts.map(client => [client.id, client]))
+        if (canKeepClients) {
+          for (const { client } of skippedClientDeletions.values()) clients.set(client.id, client)
+        }
+        throw new BackupMergeConflict('clientDeletionConflict', canKeepClients ? keepIds : [], [...clients.values()])
+      }
+      if (skippedClientDeletions.size) stats.keptClients = skippedClientDeletions.size
     }
   )
 

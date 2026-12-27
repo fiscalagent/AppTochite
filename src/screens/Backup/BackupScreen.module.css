@@ -339,6 +339,16 @@
   line-height: 1.5;
 }
 
+.conflictClients {
+  margin-top: var(--space-2);
+  overflow-wrap: anywhere;
+}
+
+.conflictClients ul {
+  margin: 0;
+  padding-inline-start: var(--space-4);
+}
+
 .previewActions {
   display: flex;
   flex-direction: column;

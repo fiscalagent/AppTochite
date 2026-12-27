@@ -38,6 +38,7 @@ import {
   downloadBlob,
   updateLastBackupAt,
   getOPFSBackupMeta,
+  getOPFSBackupErrors,
   readOPFSBackup,
   checkOPFSIntegrity,
   getDailyBackupMeta,
@@ -62,7 +63,6 @@ import {
   type DailyBackupMeta,
   type FolderBackupMeta,
   type FolderPrevMeta,
-  type PreRestoreSnapshotMeta,
 } from '../../utils/backup'
 import { BackupValidationError, backupValidationMessage, getUnlinkedSharpenings, parseBackup, validateBackup } from '../../utils/backupImport'
 import { supportsFileSystemAccess } from '../../utils/fileSystemAccess'
@@ -161,9 +161,14 @@ export default function BackupScreen() {
   const fileInputRef = useRef<HTMLInputElement>(null)
   const { hasUpdate } = useVersionCheck()
 
-  const [preview, setPreview] = useState<BackupFile | null>(null)
-  const [mergeBlock, setMergeBlock] = useState<BackupMergeConflict['reason'] | 'checkFailed' | null>(null)
-  const [previewIsRecoveryPoint, setPreviewIsRecoveryPoint] = useState(false)
+  type RecoveryPreview = Extract<Awaited<ReturnType<typeof readPreRestoreSnapshot>>, { status: 'opened' }>
+  const [previewState, setPreview] = useState<{ backup: BackupFile; recovery?: RecoveryPreview } | null>(null)
+  const preview = previewState?.backup
+  const recoveryPreview = previewState?.recovery
+  const [mergeIssue, setMergeIssue] = useState<BackupMergeConflict | 'checkFailed' | null>(null)
+  const mergeConflict = mergeIssue instanceof BackupMergeConflict ? mergeIssue : null
+  const mergeBlock = mergeConflict ? mergeConflict.reason : mergeIssue === 'checkFailed' ? mergeIssue : null
+  const keepClientIds = mergeConflict?.keepClientIds ?? []
   const [omitUnlinked, setOmitUnlinked] = useState(false)
   const unlinked = useMemo(() => preview ? getUnlinkedSharpenings(preview) : [], [preview])
   const canApplyPreview = unlinked.length === 0 || omitUnlinked
@@ -184,6 +189,7 @@ export default function BackupScreen() {
   const [written, setWritten] = useState(0)
   const [opfsMeta, setOpfsMeta] = useState<OPFSBackupMeta | null | undefined>(undefined)
   const [dailyMeta, setDailyMeta] = useState<DailyBackupMeta | null | undefined>(undefined)
+  const [opfsErrors, setOpfsErrors] = useState<Awaited<ReturnType<typeof getOPFSBackupErrors>>>()
   const [folderMeta, setFolderMeta] = useState<FolderBackupMeta | null | undefined>(undefined)
   const [folderWorking, setFolderWorking] = useState(false)
   const [folderPrevMeta, setFolderPrevMeta] = useState<FolderPrevMeta | null | undefined>(undefined)
@@ -193,7 +199,10 @@ export default function BackupScreen() {
   // Причина последнего пропуска авто-бэкапа — диагностика на случай, если у
   // пользователя выключена аналитика и телеметрия nfb_auto_skip не долетает.
   const [nativeSkip, setNativeSkip] = useState<{ reason: SkipReason; day: string } | null>(null)
-  const [preRestoreMeta, setPreRestoreMeta] = useState<PreRestoreSnapshotMeta | null | undefined>(undefined)
+  const [preRestoreInfo, setPreRestoreInfo] = useState<Awaited<ReturnType<typeof getPreRestoreSnapshotMeta>>>()
+  const [preRestoreReadError, setPreRestoreReadError] = useState<keyof Dict['backup']['recoveryReadErrors'] | null>(null)
+  const recoveryReadFailure = preRestoreReadError ??
+    (preRestoreInfo?.status === 'error' && preRestoreInfo.reason !== 'missing' ? preRestoreInfo.reason : null)
   const [periodicStatus, setPeriodicStatus] = useState<'on' | 'off' | 'unsupported' | undefined>(undefined)
   const [opfsValid, setOpfsValid] = useState<boolean | undefined>(undefined)
 
@@ -220,9 +229,10 @@ export default function BackupScreen() {
       else setOpfsValid(undefined)
     })
     getDailyBackupMeta(db).then(setDailyMeta)
+    getOPFSBackupErrors(db).then(setOpfsErrors).catch(() => {})
     getFolderBackupMeta(db).then(setFolderMeta)
     getFolderPrevMeta(db).then(setFolderPrevMeta)
-    getPreRestoreSnapshotMeta().then(setPreRestoreMeta)
+    getPreRestoreSnapshotMeta().then(setPreRestoreInfo)
     getPeriodicSyncStatus().then(setPeriodicStatus)
     if (IS_CAPACITOR) {
       import('../../utils/nativeFolderBackup').then(m => {
@@ -611,26 +621,34 @@ export default function BackupScreen() {
     await loadPreview(async () => parseBackup(await file.text(), true), t.backup.fileReadError)
   }
 
-  async function loadPreview(read: () => Promise<BackupFile | null>, fallback: string, recoveryPoint = false) {
+  async function loadPreview(
+    read: () => Promise<BackupFile | Awaited<ReturnType<typeof readPreRestoreSnapshot>> | null>,
+    fallback: string,
+  ) {
     setPreview(null)
-    setMergeBlock(null)
+    setMergeIssue(null)
     setRecoveryPointError(null)
-    setPreviewIsRecoveryPoint(recoveryPoint)
+    setPreRestoreReadError(null)
     setConfirmReplace(false)
     setOmitUnlinked(false)
     setReading(true)
     try {
-      const backup = await read()
-      if (!backup) {
+      const result = await read()
+      if (!result) {
         showToast(fallback)
         return
       }
-      try {
-        await checkBackupMerge(db, backup)
-      } catch (error) {
-        setMergeBlock(error instanceof BackupMergeConflict ? error.reason : 'checkFailed')
+      if ('status' in result && result.status === 'error') {
+        setPreRestoreReadError(result.reason)
+        return
       }
-      setPreview(backup)
+      const next = 'status' in result ? { backup: result.backup, recovery: result } : { backup: result }
+      try {
+        await checkBackupMerge(db, next.backup)
+      } catch (error) {
+        setMergeIssue(error instanceof BackupMergeConflict ? error : 'checkFailed')
+      }
+      setPreview(next)
     } catch (error) {
       showToast(importError(error, fallback))
     } finally {
@@ -657,8 +675,9 @@ export default function BackupScreen() {
     }
   }
 
-  async function applyImport(mode: 'replace' | 'merge') {
+  async function applyImport(mode: 'replace' | 'merge' | 'mergeRemaining') {
     if (applying.current || (mode === 'merge' && mergeBlock)) return
+    if (mode === 'mergeRemaining' && (!keepClientIds.length || mergeBlock !== 'clientDeletionConflict')) return
     const backup = selectedBackup()
     if (!backup) return
     applying.current = true
@@ -677,7 +696,7 @@ export default function BackupScreen() {
         return
       }
       if (snapshot.status === 'created') {
-        setPreRestoreMeta(snapshot.meta)
+        setPreRestoreInfo({ status: 'opened', meta: snapshot.meta, fallback: null })
         setSavedRecoveryPoint(true)
       }
       setPreparingRecoveryPoint(false)
@@ -687,12 +706,13 @@ export default function BackupScreen() {
         if (IS_CAPACITOR) markLaunch('restore')
         await restoreBackup(db, input, setWritten, {
           checkCurrent: snapshot.checkCurrent,
-          recoveryPoint: previewIsRecoveryPoint,
+          recoveryPoint: !!recoveryPreview,
         })
         if (IS_CAPACITOR) markLaunch('restored')
       } else {
         setMerging(true)
-        setMergeStats(await mergeBackup(db, input, snapshot.checkCurrent))
+        setMergeStats(await mergeBackup(db, input, snapshot.checkCurrent,
+          mode === 'mergeRemaining' ? keepClientIds : undefined))
       }
       track('backup_restore', { mode }).catch(() => {})
       setPreview(null)
@@ -703,7 +723,7 @@ export default function BackupScreen() {
       }
     } catch (error) {
       if (replace && writing && IS_CAPACITOR) markLaunch('restore-error')
-      if (error instanceof BackupMergeConflict) setMergeBlock(error.reason)
+      if (error instanceof BackupMergeConflict) setMergeIssue(error)
       else if (error instanceof StaleRecoveryPointError) setRecoveryPointError(t.backup.recoveryPointStale)
       else showToast(importError(error, replace ? t.backup.restoreError : t.backup.mergeError))
     } finally {
@@ -750,9 +770,9 @@ export default function BackupScreen() {
     id: 'daily', storage: 1, label: t.backup.copyBrowserDaily, date: dailyMeta.date, size: dailyMeta.size, action: 'restore',
     run: () => loadPreview(() => readDailyBackup(db, true), t.backup.dailyNotFound),
   })
-  if (preRestoreMeta) restoreCopies.push({
-    id: 'prerestore', storage: 1, label: t.backup.copyBrowserPreRestore, date: preRestoreMeta.date, size: preRestoreMeta.size, action: 'restore',
-    run: () => loadPreview(() => readPreRestoreSnapshot(true), t.backup.autoNotFound, true),
+  if (preRestoreInfo?.status === 'opened') restoreCopies.push({
+    id: 'prerestore', storage: 1, label: t.backup.copyBrowserPreRestore, ...preRestoreInfo.meta, action: 'restore',
+    run: () => loadPreview(readPreRestoreSnapshot, t.backup.recoveryReadErrors.unreadable),
   })
   if (folderMeta?.lastAt) restoreCopies.push({
     id: 'folder', storage: 2, label: t.backup.copyFolder, date: folderMeta.lastAt, size: folderMeta.size, action: 'restore',
@@ -848,6 +868,15 @@ export default function BackupScreen() {
                     {`${fmtDateTimeLong(locale, opfsMeta.date)} · ${fmtSize(opfsMeta.size)}`}
                   </>)}
           </span>
+          {opfsErrors?.current && (
+            <p className={s.autoBackupWarn} role="status">
+              {t.backup.opfsCurrentFailed(opfsErrors.current)}
+              {!opfsMeta && dailyMeta && <> {t.backup.opfsLastAvailable(fmtDateTimeLong(locale, dailyMeta.date))}</>}
+            </p>
+          )}
+          {opfsErrors?.daily && (
+            <p className={s.autoBackupWarn} role="status">{t.backup.opfsDailyFailed(opfsErrors.daily)}</p>
+          )}
           {opfsValid === false && <p className={s.autoBackupWarn}>{t.backup.opfsCorruptWarn}</p>}
           <p className={s.destSub}>{t.backup.storageBrowserDesc}</p>
         </div>
@@ -1023,6 +1052,9 @@ export default function BackupScreen() {
               <div className={s.previewRow}><span>{t.backup.addedNew}</span><span>{mergeStats.added}</span></div>
               <div className={s.previewRow}><span>{t.backup.updatedNewer}</span><span>{mergeStats.updated}</span></div>
               <div className={s.previewRow}><span>{t.backup.keptUnchanged}</span><span>{mergeStats.skipped}</span></div>
+              {!!mergeStats.keptClients && (
+                <div className={s.previewRow}><span>{t.backup.clientsKeptOnMerge}</span><span>{mergeStats.keptClients}</span></div>
+              )}
             </div>
             <div className={s.previewActions}>
               <button className={s.secondaryBtn} onClick={() => setMergeStats(null)}>{t.backup.close}</button>
@@ -1065,6 +1097,11 @@ export default function BackupScreen() {
               <p className={s.desc} style={{ fontSize: 12 }}>{t.backup.restoreCloudSteps}</p>
             )}
 
+            {recoveryReadFailure && (
+              <p className={s.warningDanger} role="alert">
+                {t.backup.recoveryReadErrors[recoveryReadFailure]}
+              </p>
+            )}
             {/* Из файла — отдельный путь */}
             <button className={s.primaryBtn} disabled={reading} onClick={() => fileInputRef.current?.click()}>
               {reading ? t.backup.reading : t.backup.chooseFile}
@@ -1080,8 +1117,18 @@ export default function BackupScreen() {
         ) : (
           <div className={s.preview}>
             <p className={s.previewDate}>
-              {t.backup.backupDate(fmtDate(locale, preview.exportedAt))}
+              {recoveryPreview
+                ? t.backup.recoveryPreviewFile(
+                  fmtDateTimeLong(locale, recoveryPreview.meta.date),
+                  recoveryPreview.meta.size.toLocaleString(locale),
+                )
+                : t.backup.backupDate(fmtDate(locale, preview.exportedAt))}
             </p>
+            {recoveryPreview?.fallback && (
+              <p className={s.warning} role="status">
+                {t.backup.recoveryFallback[recoveryPreview.fallback](fmtDateTimeLong(locale, recoveryPreview.meta.date))}
+              </p>
+            )}
             <div className={s.previewRows}>
               <div className={s.previewRow}><span>{t.backup.rowClients}</span><span>{preview.data.clients.length}</span></div>
               <div className={s.previewRow}><span>{t.backup.rowSharpenings}</span><span>{preview.data.sharpenings.length}</span></div>
@@ -1090,11 +1137,24 @@ export default function BackupScreen() {
               <div className={s.previewRow}><span>{t.backup.rowKnives}</span><span>{preview.data.knives.length}</span></div>
             </div>
             {mergeBlock ? (
-              <div className={s.warningDanger} role="alert">{t.backup.mergeBlocked[mergeBlock]}</div>
+              <div className={s.warningDanger} role="alert">
+                {t.backup.mergeBlocked[mergeBlock]}
+                {!!mergeConflict?.clients.length && (
+                  <div className={s.conflictClients}>
+                    <strong>{t.backup.conflictingClients(mergeConflict.clients.length)}</strong>
+                    <ul>
+                      {mergeConflict.clients.map(client => <li key={client.id}>{client.name}</li>)}
+                    </ul>
+                  </div>
+                )}
+              </div>
             ) : (
               <div className={s.warning}>
                 <strong>{t.backup.mergeStrong}</strong>{t.backup.mergeWarningText}
               </div>
+            )}
+            {mergeBlock === 'clientDeletionConflict' && (
+              <p className={s.desc}>{keepClientIds.length ? t.backup.mergeRemainingDescription : t.backup.mergeChooseAnother}</p>
             )}
             <div className={s.warningDanger}>
               <strong>{t.backup.replaceStrong}</strong>{t.backup.replaceWarningText}
@@ -1126,9 +1186,15 @@ export default function BackupScreen() {
               <p role="status">{t.backup.written(written, preview.data.sharpenings.length - unlinked.length)}</p>
             )}
             <div className={s.previewActions}>
-              <button className={s.primaryBtn} onClick={() => applyImport('merge')} disabled={importBusy || !canApplyPreview || mergeBlock !== null}>
-                {merging ? t.backup.merging : t.backup.merge}
-              </button>
+              {keepClientIds.length ? (
+                <button className={s.primaryBtn} onClick={() => applyImport('mergeRemaining')} disabled={importBusy || !canApplyPreview}>
+                  {merging ? t.backup.merging : t.backup.mergeRemaining}
+                </button>
+              ) : (
+                <button className={s.primaryBtn} onClick={() => applyImport('merge')} disabled={importBusy || !canApplyPreview || mergeBlock !== null}>
+                  {merging ? t.backup.merging : t.backup.merge}
+                </button>
+              )}
               <button className={s.dangerBtn} onClick={() => setConfirmReplace(true)} disabled={importBusy || !canApplyPreview}>
                 {restoring ? t.backup.restoring : t.backup.replaceAll}
               </button>

@@ -40,9 +40,9 @@ async function findFile(root: FileSystemDirectoryHandle, name: string): Promise<
   }
 }
 
-async function readStamp(root: FileSystemDirectoryHandle, name: string): Promise<CommitStamp | null> {
+async function readStamp(root: FileSystemDirectoryHandle, name: string, onInvalid?: () => void): Promise<CommitStamp | null> {
   const file = await findFile(root, name + '.commit')
-  if (!file?.size) return null
+  if (!file) return null
   const json = await file.text()
   try {
     const stamp = JSON.parse(json) as Partial<CommitStamp> | null
@@ -53,20 +53,36 @@ async function readStamp(root: FileSystemDirectoryHandle, name: string): Promise
   } catch {
     // Прерванная запись указателя одного слота не затрагивает соседний.
   }
+  onInvalid?.()
   return null
 }
 
-async function* committedFiles(root: FileSystemDirectoryHandle, allowLegacy = true) {
+export type OPFSSlotFailure = 'unreadable' | 'invalid'
+
+async function* committedFiles(
+  root: FileSystemDirectoryHandle,
+  allowLegacy = true,
+  onSkipped?: (reason: OPFSSlotFailure) => void,
+) {
   const slots = await Promise.all([LEGACY_SLOT, ALTERNATE_SLOT].map(async name => ({
     name,
-    stamp: await readStamp(root, name),
+    stamp: await readStamp(root, name, () => onSkipped?.('invalid')).catch(error => {
+      if (!onSkipped) throw error
+      onSkipped('unreadable')
+      return null
+    }),
   })))
   slots.sort((a, b) => (b.stamp?.generation ?? 0) - (a.stamp?.generation ?? 0))
   for (const { name, stamp } of slots) {
     if (!stamp) continue
-    const file = await findFile(root, name)
+    const file = await findFile(root, name).catch(error => {
+      if (!onSkipped) throw error
+      return null
+    })
     if (file?.size === stamp.size && file.lastModified === stamp.lastModified) {
       yield { file, name, generation: stamp.generation }
+    } else {
+      onSkipped?.(file ? 'invalid' : 'unreadable')
     }
   }
   // До первого обновления старый файл не имеет указателя. Не выдаём за него
@@ -82,8 +98,12 @@ export async function getCommittedOPFSFile(root: FileSystemDirectoryHandle): Pro
   return null
 }
 
-export async function* readCommittedOPFSFiles(root: FileSystemDirectoryHandle, allowLegacy = true) {
-  for await (const { file } of committedFiles(root, allowLegacy)) yield file
+export async function* readCommittedOPFSFiles(
+  root: FileSystemDirectoryHandle,
+  allowLegacy = true,
+  onSkipped?: (reason: OPFSSlotFailure) => void,
+) {
+  for await (const { file } of committedFiles(root, allowLegacy, onSkipped)) yield file
 }
 
 export class OPFSVerificationError extends Error {}
@@ -155,9 +175,7 @@ export async function commitOPFSBackup(
   try {
     await writeOPFSFile(root, name + '.commit', new Blob([JSON.stringify({ ...stamp, generation })]), verifyContents)
   } catch (error) {
-    if (verifyContents) {
-      try { await root.removeEntry(name + '.commit') } catch { /* Предыдущий слот сохранён. */ }
-    }
+    try { await root.removeEntry(name + '.commit') } catch { /* Предыдущий слот сохранён. */ }
     throw error
   }
   return stamp
