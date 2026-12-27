@@ -52,9 +52,9 @@ export default function TrashScreen() {
   }
 
   async function handlePurge(g: TrashGroup) {
-    await purgeBatch(db, g.batchId)
+    const { clientsRetained } = await purgeBatch(db, g.batchId)
     setConfirmPurge(null)
-    showToast(t.trash.purged)
+    showToast(clientsRetained ? t.trash.purgeClientRetained : t.trash.purged)
   }
 
   return (

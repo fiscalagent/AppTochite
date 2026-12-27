@@ -159,6 +159,64 @@ public class SafFolderPlugin extends Plugin {
         while ((read = input.read(chunk)) != -1) output.write(chunk, 0, read);
     }
 
+    @PluginMethod
+    public void saveStonesCsv(PluginCall call) {
+        String cacheName = call.getString("cacheName");
+        if (cacheName == null || !cacheName.matches("saf-stones-[a-z0-9-]{8,64}\\.csv")
+            || !new File(getContext().getCacheDir(), cacheName).isFile()) {
+            call.reject("Missing CSV cache file");
+            return;
+        }
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("text/csv");
+        intent.putExtra(Intent.EXTRA_TITLE, "stones.csv");
+        try {
+            startActivityForResult(call, intent, "saveStonesCsvResult");
+        } catch (Exception e) {
+            call.reject("Could not open the save dialog", e);
+        }
+    }
+
+    @ActivityCallback
+    private void saveStonesCsvResult(PluginCall call, ActivityResult result) {
+        if (call == null) return;
+        String cacheName = call.getString("cacheName");
+        if (cacheName == null || !cacheName.matches("saf-stones-[a-z0-9-]{8,64}\\.csv")) {
+            call.reject("Missing CSV cache file");
+            return;
+        }
+        File source = new File(getContext().getCacheDir(), cacheName);
+        Uri destination = result.getResultCode() == Activity.RESULT_OK && result.getData() != null
+            ? result.getData().getData()
+            : null;
+        getBridge().execute(() -> {
+            try {
+                if (destination != null) {
+                    try (InputStream input = new FileInputStream(source);
+                         OutputStream output = getContext().getContentResolver().openOutputStream(destination, "wt")) {
+                        if (output == null) throw new IOException("Could not open output stream");
+                        copy(input, output);
+                    }
+                }
+                JSObject response = new JSObject();
+                response.put("saved", destination != null);
+                call.resolve(response);
+            } catch (Exception e) {
+                if (destination != null) {
+                    try {
+                        DocumentsContract.deleteDocument(getContext().getContentResolver(), destination);
+                    } catch (Exception ignored) {
+                        // Some providers do not allow deleting the incomplete document.
+                    }
+                }
+                call.reject("Could not save CSV", e);
+            } finally {
+                source.delete();
+            }
+        });
+    }
+
     private boolean isCompleteBackup(DocumentFile file) throws IOException {
         try (JsonReader reader = new JsonReader(new InputStreamReader(openInput(file), StandardCharsets.UTF_8))) {
             boolean hasVersion = false;

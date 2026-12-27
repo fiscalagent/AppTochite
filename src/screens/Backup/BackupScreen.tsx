@@ -38,6 +38,7 @@ import {
   downloadBlob,
   updateLastBackupAt,
   getOPFSBackupMeta,
+  getOPFSBackupErrors,
   readOPFSBackup,
   checkOPFSIntegrity,
   getDailyBackupMeta,
@@ -62,7 +63,6 @@ import {
   type DailyBackupMeta,
   type FolderBackupMeta,
   type FolderPrevMeta,
-  type PreRestoreSnapshotMeta,
 } from '../../utils/backup'
 import { BackupValidationError, backupValidationMessage, getUnlinkedSharpenings, parseBackup, validateBackup } from '../../utils/backupImport'
 import { supportsFileSystemAccess } from '../../utils/fileSystemAccess'
@@ -161,9 +161,11 @@ export default function BackupScreen() {
   const fileInputRef = useRef<HTMLInputElement>(null)
   const { hasUpdate } = useVersionCheck()
 
-  const [preview, setPreview] = useState<BackupFile | null>(null)
+  type RecoveryPreview = Extract<Awaited<ReturnType<typeof readPreRestoreSnapshot>>, { status: 'opened' }>
+  const [previewState, setPreview] = useState<{ backup: BackupFile; recovery?: RecoveryPreview } | null>(null)
+  const preview = previewState?.backup
+  const recoveryPreview = previewState?.recovery
   const [mergeBlock, setMergeBlock] = useState<BackupMergeConflict['reason'] | 'checkFailed' | null>(null)
-  const [previewIsRecoveryPoint, setPreviewIsRecoveryPoint] = useState(false)
   const [omitUnlinked, setOmitUnlinked] = useState(false)
   const unlinked = useMemo(() => preview ? getUnlinkedSharpenings(preview) : [], [preview])
   const canApplyPreview = unlinked.length === 0 || omitUnlinked
@@ -184,6 +186,7 @@ export default function BackupScreen() {
   const [written, setWritten] = useState(0)
   const [opfsMeta, setOpfsMeta] = useState<OPFSBackupMeta | null | undefined>(undefined)
   const [dailyMeta, setDailyMeta] = useState<DailyBackupMeta | null | undefined>(undefined)
+  const [opfsErrors, setOpfsErrors] = useState<Awaited<ReturnType<typeof getOPFSBackupErrors>>>()
   const [folderMeta, setFolderMeta] = useState<FolderBackupMeta | null | undefined>(undefined)
   const [folderWorking, setFolderWorking] = useState(false)
   const [folderPrevMeta, setFolderPrevMeta] = useState<FolderPrevMeta | null | undefined>(undefined)
@@ -193,7 +196,10 @@ export default function BackupScreen() {
   // Причина последнего пропуска авто-бэкапа — диагностика на случай, если у
   // пользователя выключена аналитика и телеметрия nfb_auto_skip не долетает.
   const [nativeSkip, setNativeSkip] = useState<{ reason: SkipReason; day: string } | null>(null)
-  const [preRestoreMeta, setPreRestoreMeta] = useState<PreRestoreSnapshotMeta | null | undefined>(undefined)
+  const [preRestoreInfo, setPreRestoreInfo] = useState<Awaited<ReturnType<typeof getPreRestoreSnapshotMeta>>>()
+  const [preRestoreReadError, setPreRestoreReadError] = useState<keyof Dict['backup']['recoveryReadErrors'] | null>(null)
+  const recoveryReadFailure = preRestoreReadError ??
+    (preRestoreInfo?.status === 'error' && preRestoreInfo.reason !== 'missing' ? preRestoreInfo.reason : null)
   const [periodicStatus, setPeriodicStatus] = useState<'on' | 'off' | 'unsupported' | undefined>(undefined)
   const [opfsValid, setOpfsValid] = useState<boolean | undefined>(undefined)
 
@@ -220,9 +226,10 @@ export default function BackupScreen() {
       else setOpfsValid(undefined)
     })
     getDailyBackupMeta(db).then(setDailyMeta)
+    getOPFSBackupErrors(db).then(setOpfsErrors).catch(() => {})
     getFolderBackupMeta(db).then(setFolderMeta)
     getFolderPrevMeta(db).then(setFolderPrevMeta)
-    getPreRestoreSnapshotMeta().then(setPreRestoreMeta)
+    getPreRestoreSnapshotMeta().then(setPreRestoreInfo)
     getPeriodicSyncStatus().then(setPeriodicStatus)
     if (IS_CAPACITOR) {
       import('../../utils/nativeFolderBackup').then(m => {
@@ -611,26 +618,34 @@ export default function BackupScreen() {
     await loadPreview(async () => parseBackup(await file.text(), true), t.backup.fileReadError)
   }
 
-  async function loadPreview(read: () => Promise<BackupFile | null>, fallback: string, recoveryPoint = false) {
+  async function loadPreview(
+    read: () => Promise<BackupFile | Awaited<ReturnType<typeof readPreRestoreSnapshot>> | null>,
+    fallback: string,
+  ) {
     setPreview(null)
     setMergeBlock(null)
     setRecoveryPointError(null)
-    setPreviewIsRecoveryPoint(recoveryPoint)
+    setPreRestoreReadError(null)
     setConfirmReplace(false)
     setOmitUnlinked(false)
     setReading(true)
     try {
-      const backup = await read()
-      if (!backup) {
+      const result = await read()
+      if (!result) {
         showToast(fallback)
         return
       }
+      if ('status' in result && result.status === 'error') {
+        setPreRestoreReadError(result.reason)
+        return
+      }
+      const next = 'status' in result ? { backup: result.backup, recovery: result } : { backup: result }
       try {
-        await checkBackupMerge(db, backup)
+        await checkBackupMerge(db, next.backup)
       } catch (error) {
         setMergeBlock(error instanceof BackupMergeConflict ? error.reason : 'checkFailed')
       }
-      setPreview(backup)
+      setPreview(next)
     } catch (error) {
       showToast(importError(error, fallback))
     } finally {
@@ -677,7 +692,7 @@ export default function BackupScreen() {
         return
       }
       if (snapshot.status === 'created') {
-        setPreRestoreMeta(snapshot.meta)
+        setPreRestoreInfo({ status: 'opened', meta: snapshot.meta, fallback: null })
         setSavedRecoveryPoint(true)
       }
       setPreparingRecoveryPoint(false)
@@ -687,7 +702,7 @@ export default function BackupScreen() {
         if (IS_CAPACITOR) markLaunch('restore')
         await restoreBackup(db, input, setWritten, {
           checkCurrent: snapshot.checkCurrent,
-          recoveryPoint: previewIsRecoveryPoint,
+          recoveryPoint: !!recoveryPreview,
         })
         if (IS_CAPACITOR) markLaunch('restored')
       } else {
@@ -750,9 +765,9 @@ export default function BackupScreen() {
     id: 'daily', storage: 1, label: t.backup.copyBrowserDaily, date: dailyMeta.date, size: dailyMeta.size, action: 'restore',
     run: () => loadPreview(() => readDailyBackup(db, true), t.backup.dailyNotFound),
   })
-  if (preRestoreMeta) restoreCopies.push({
-    id: 'prerestore', storage: 1, label: t.backup.copyBrowserPreRestore, date: preRestoreMeta.date, size: preRestoreMeta.size, action: 'restore',
-    run: () => loadPreview(() => readPreRestoreSnapshot(true), t.backup.autoNotFound, true),
+  if (preRestoreInfo?.status === 'opened') restoreCopies.push({
+    id: 'prerestore', storage: 1, label: t.backup.copyBrowserPreRestore, ...preRestoreInfo.meta, action: 'restore',
+    run: () => loadPreview(readPreRestoreSnapshot, t.backup.recoveryReadErrors.unreadable),
   })
   if (folderMeta?.lastAt) restoreCopies.push({
     id: 'folder', storage: 2, label: t.backup.copyFolder, date: folderMeta.lastAt, size: folderMeta.size, action: 'restore',
@@ -848,6 +863,15 @@ export default function BackupScreen() {
                     {`${fmtDateTimeLong(locale, opfsMeta.date)} · ${fmtSize(opfsMeta.size)}`}
                   </>)}
           </span>
+          {opfsErrors?.current && (
+            <p className={s.autoBackupWarn} role="status">
+              {t.backup.opfsCurrentFailed(opfsErrors.current)}
+              {!opfsMeta && dailyMeta && <> {t.backup.opfsLastAvailable(fmtDateTimeLong(locale, dailyMeta.date))}</>}
+            </p>
+          )}
+          {opfsErrors?.daily && (
+            <p className={s.autoBackupWarn} role="status">{t.backup.opfsDailyFailed(opfsErrors.daily)}</p>
+          )}
           {opfsValid === false && <p className={s.autoBackupWarn}>{t.backup.opfsCorruptWarn}</p>}
           <p className={s.destSub}>{t.backup.storageBrowserDesc}</p>
         </div>
@@ -1065,6 +1089,11 @@ export default function BackupScreen() {
               <p className={s.desc} style={{ fontSize: 12 }}>{t.backup.restoreCloudSteps}</p>
             )}
 
+            {recoveryReadFailure && (
+              <p className={s.warningDanger} role="alert">
+                {t.backup.recoveryReadErrors[recoveryReadFailure]}
+              </p>
+            )}
             {/* Из файла — отдельный путь */}
             <button className={s.primaryBtn} disabled={reading} onClick={() => fileInputRef.current?.click()}>
               {reading ? t.backup.reading : t.backup.chooseFile}
@@ -1080,8 +1109,18 @@ export default function BackupScreen() {
         ) : (
           <div className={s.preview}>
             <p className={s.previewDate}>
-              {t.backup.backupDate(fmtDate(locale, preview.exportedAt))}
+              {recoveryPreview
+                ? t.backup.recoveryPreviewFile(
+                  fmtDateTimeLong(locale, recoveryPreview.meta.date),
+                  recoveryPreview.meta.size.toLocaleString(locale),
+                )
+                : t.backup.backupDate(fmtDate(locale, preview.exportedAt))}
             </p>
+            {recoveryPreview?.fallback && (
+              <p className={s.warning} role="status">
+                {t.backup.recoveryFallback[recoveryPreview.fallback](fmtDateTimeLong(locale, recoveryPreview.meta.date))}
+              </p>
+            )}
             <div className={s.previewRows}>
               <div className={s.previewRow}><span>{t.backup.rowClients}</span><span>{preview.data.clients.length}</span></div>
               <div className={s.previewRow}><span>{t.backup.rowSharpenings}</span><span>{preview.data.sharpenings.length}</span></div>
