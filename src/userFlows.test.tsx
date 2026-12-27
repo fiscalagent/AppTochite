@@ -12,6 +12,9 @@ import { parseBackup } from './utils/backupImport'
 import { LocaleProvider } from './i18n'
 import { ru } from './i18n/dict/ru'
 import BackupScreen from './screens/Backup/BackupScreen'
+import ReferenceScreen from './screens/Reference/ReferenceScreen'
+import * as safFolder from './plugins/safFolder'
+import * as backup from './utils/backup'
 import { Recovery } from './screens/Recovery/entry'
 import duplicateClientBackup from './test-fixtures/backup-duplicate-client.json'
 import { mockOPFS } from './test-fixtures/mockOPFS'
@@ -46,6 +49,7 @@ afterEach(async () => {
   host.remove()
   await db.delete()
   vi.restoreAllMocks()
+  vi.unstubAllEnvs()
   vi.unstubAllGlobals()
 })
 
@@ -59,6 +63,7 @@ async function renderAt(path: string) {
     { path: '/sharpenings/:id', element: <SharpeningDetail /> },
     { path: '/history', element: <HistoryFeed /> },
     { path: '/backup', element: <BackupScreen /> },
+    { path: '/reference/:tab', element: <ReferenceScreen /> },
   ] }], { initialEntries: [path] })
   await act(async () => root.render(<LocaleProvider><ToastProvider><RouterProvider router={router} /></ToastProvider></LocaleProvider>))
   return router
@@ -88,6 +93,69 @@ async function type(input: HTMLInputElement, value: string) {
     input.dispatchEvent(new Event('input', { bubbles: true }))
   })
 }
+
+describe('stone catalog CSV export', () => {
+  it.each(['capacitor', 'production'])('exports the full loaded catalog in %s mode', async mode => {
+    vi.stubEnv('MODE', mode)
+    const save = vi.spyOn(safFolder, 'saveStonesCsv').mockResolvedValue(true)
+    const download = vi.spyOn(backup, 'downloadBlob').mockImplementation(() => {})
+    const stones = [
+      { brand: 'Камень; №1', isCustom: true },
+      { brand: 'Naniwa', isCustom: false },
+    ]
+    let finishLoading!: (rows: typeof stones) => void
+    const loading = new Promise<typeof stones>(resolve => { finishLoading = resolve })
+    vi.spyOn(db.stones, 'toArray').mockReturnValue(loading as ReturnType<typeof db.stones.toArray>)
+
+    await renderAt('/reference/stones')
+    const exportButton = button(ru.reference.exportCsv)
+    expect(exportButton.disabled).toBe(true)
+    finishLoading(stones)
+    await waitFor(() => expect(exportButton.disabled).toBe(false))
+    await type(host.querySelector('input:not([type=file])')!, 'Naniwa')
+    expect(host.textContent).not.toContain('Камень; №1')
+    await click(exportButton)
+
+    let content: string
+    if (mode === 'capacitor') {
+      expect(save).toHaveBeenCalledTimes(1)
+      expect(download).not.toHaveBeenCalled()
+      expect(document.body.textContent).toContain(ru.reference.stonesExportSaved)
+      content = save.mock.calls[0][0]
+    } else {
+      expect(download).toHaveBeenCalledExactlyOnceWith(expect.any(Blob), 'stones.csv')
+      expect(save).not.toHaveBeenCalled()
+      const [blob] = download.mock.calls[0]
+      expect(blob.type).toBe('text/csv;charset=utf-8')
+      content = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader()
+        reader.onload = () => resolve(String(reader.result))
+        reader.onerror = () => reject(reader.error)
+        reader.readAsText(blob)
+      })
+    }
+    expect(content).toContain('"Название";"мкм";"FEPA";"JIS";"ГОСТ";"тип";"СОЖ"')
+    expect(content).toContain('"Камень; №1"')
+    expect(content).toContain('"Naniwa"')
+  })
+
+  it.each([
+    { scenario: 'cancelled', errorShown: false },
+    { scenario: 'write failed', errorShown: true },
+  ])('handles Android export when $scenario', async ({ errorShown }) => {
+    vi.stubEnv('MODE', 'capacitor')
+    const save = vi.spyOn(safFolder, 'saveStonesCsv')
+    if (errorShown) save.mockRejectedValue(new Error('No space left'))
+    else save.mockResolvedValue(false)
+    await renderAt('/reference/stones')
+    const exportButton = button(ru.reference.exportCsv)
+    await waitFor(() => expect(exportButton.disabled).toBe(false))
+    await click(exportButton)
+    expect(exportButton.disabled).toBe(false)
+    expect(document.body.textContent?.includes(ru.reference.stonesExportError)).toBe(errorShown)
+    expect(document.body.textContent).not.toContain(ru.reference.stonesExportSaved)
+  })
+})
 
 async function importText(text: string, size?: number) {
   const input = host.querySelector<HTMLInputElement>('input[type=file]')!

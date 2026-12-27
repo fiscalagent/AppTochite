@@ -414,6 +414,8 @@ export const en = {
     posFin: 'Fin',
     addStone: '+ Add stone',
     exportCsv: '⬇ Export CSV',
+    stonesExportError: 'Could not export the stone catalog',
+    stonesExportSaved: 'Stone catalog saved',
     importCsv: '⬆ Import CSV',
     newStone: 'New stone',
     editStone: 'Edit stone',
@@ -769,6 +771,7 @@ export const en = {
     migrationDownload: 'Download the app',
     nativeUpdateText: (v: string) => `Version ${v} is available — update the app.`,
     nativeUpdateCta: 'Update',
+    nativeUpdateOpenError: 'Could not open the browser. Download the APK at apptochite.github.io.',
 
     iosInstallTitle: 'Add to your Home Screen',
     iosInstallIntro: 'Then your journal opens with one tap and works offline.',

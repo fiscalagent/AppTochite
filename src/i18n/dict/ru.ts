@@ -380,6 +380,8 @@ export const ru = {
     // 7b камни
     addStone: '+ Добавить камень',
     exportCsv: '⬇ Экспорт CSV',
+    stonesExportError: 'Не удалось экспортировать справочник камней',
+    stonesExportSaved: 'Справочник камней сохранён',
     importCsv: '⬆ Загрузить CSV',
     newStone: 'Новый камень',
     editStone: 'Редактировать камень',
@@ -753,6 +755,7 @@ export const ru = {
     migrationDownload: 'Скачать приложение',
     nativeUpdateText: (v: string) => `Вышла новая версия ${v} — обновите приложение.`,
     nativeUpdateCta: 'Обновить',
+    nativeUpdateOpenError: 'Не удалось открыть браузер. Скачайте APK на apptochite.github.io.',
 
     iosInstallTitle: 'Добавьте на экран «Домой»',
     iosInstallIntro: 'Тогда журнал открывается одним касанием и работает без интернета.',

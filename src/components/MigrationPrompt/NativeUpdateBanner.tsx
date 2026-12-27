@@ -2,11 +2,12 @@ import { useEffect, useState } from 'react'
 import { track } from '../../services/analytics'
 import { useT } from '../../i18n'
 import s from '../InstallNudge/InstallBanner.module.css'
+import NativeUpdateButton from './NativeUpdateButton'
 
 // Плашка «вышла новая версия» для APK (Ф4). Off-store не умеет автообновление,
 // поэтому при обнаружении свежего GitHub Release зовём скачать новый APK. В PWA
 // обновление прилетает через service worker → баннер не нужен и DCE убирает его
-// (компонент и динамический import @capacitor/browser живут только под IS_CAPACITOR).
+// (кнопка загрузки отображается только под IS_CAPACITOR).
 const IS_CAPACITOR = import.meta.env.MODE === 'capacitor'
 // Запасная ссылка на случай пустого apkUrl (hasUpdate в APK-сборке гарантирует ассет)
 const APK_FALLBACK_URL = 'https://github.com/fiscalagent/AppTochite/releases/latest/download/app-release.apk'
@@ -31,12 +32,8 @@ export default function NativeUpdateBanner({ hasUpdate, latestVersion, apkUrl }:
 
   if (!visible) return null
 
-  async function download() {
+  function trackDownload() {
     track('native_update_click', { version: latestVersion }).catch(() => {})
-    if (IS_CAPACITOR) {
-      const { Browser } = await import('@capacitor/browser')
-      await Browser.open({ url: apkUrl || APK_FALLBACK_URL })
-    }
   }
 
   function dismiss() {
@@ -48,7 +45,9 @@ export default function NativeUpdateBanner({ hasUpdate, latestVersion, apkUrl }:
   return (
     <div className={s.banner}>
       <span className={s.text}>{t.components.nativeUpdateText(latestVersion!)}</span>
-      <button className={s.cta} onClick={download}>{t.components.nativeUpdateCta}</button>
+      <NativeUpdateButton className={s.cta} apkUrl={apkUrl || APK_FALLBACK_URL} onClick={trackDownload}>
+        {t.components.nativeUpdateCta}
+      </NativeUpdateButton>
       <button className={s.close} onClick={dismiss} aria-label={t.components.installBannerClose}>✕</button>
     </div>
   )
